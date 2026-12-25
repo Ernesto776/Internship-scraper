@@ -1,13 +1,18 @@
 from datetime import datetime
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
+import html
 import os
 import signal
 import smtplib
+from urllib.parse import urljoin, urlparse
 from bs4 import BeautifulSoup
+from config import REQUEST_TIMEOUT_SECONDS, is_demo_mode
 from db import get_connection, get_scraper_status, init_db, parse_posted_date
 from dotenv import load_dotenv
+from email_verifier import validate_email_address
 import requests
+from url_guard import fetch_safe_html
 
 load_dotenv()
 
@@ -26,102 +31,226 @@ CHECK_INTERVAL_SECONDS = int(os.getenv("CHECK_INTERVAL", "900"))
 def is_scraper_enabled():
     return get_scraper_status("scraper_status", "active") == "active"
 
-def fetch_postings(url):
+# Resolves relative links and blocks non-http(s) URLs such as javascript:.
+def _sanitize_job_link(source_url, raw_href):
+    """Resolves a scraped href and restricts schemes to http/https."""
+    if not raw_href or raw_href == "#":
+        return "#"
+    resolved = urljoin(source_url, str(raw_href).strip())
+    scheme = urlparse(resolved).scheme.lower()
+    return resolved if scheme in ("http", "https") else "#"
+
+
+# Extracts internship rows from static HTML tables with 4+ columns.
+def _parse_html_table_postings(html_text, source_url):
+    """Parses table rows into normalized internship posting dicts."""
+    soup = BeautifulSoup(html_text, "html.parser")
+    parsed_jobs = []
+
+    for row in soup.find_all("tr"):
+        cols = row.find_all("td")
+        if len(cols) < 4:
+            continue
+        link_tag = row.find("a", href=True)
+        raw_href = link_tag["href"] if link_tag else "#"
+        parsed_jobs.append({
+            "company": cols[0].get_text(strip=True),
+            "title": cols[1].get_text(strip=True),
+            "location": cols[2].get_text(strip=True),
+            "date_added": parse_posted_date(cols[3].get_text(strip=True)),
+            "link": _sanitize_job_link(source_url, raw_href),
+            "source_url": source_url,
+        })
+
+    return parsed_jobs
+
+
+def fetch_postings(url, validate_url=False):
     """Fetches and parses postings from one URL."""
     headers = {
         "User-Agent": (
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML,"
-            " like Gecko), Chrome/120.0.0.0 Safari/537.36"
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
         ),
         "Accept-language": "en-US,en;q=0.9",
     }
 
+    if validate_url:
+        html_text, err = fetch_safe_html(
+            url, headers=headers, timeout=REQUEST_TIMEOUT_SECONDS
+        )
+        if err:
+            print(f"Notice: Blocked or failed fetch for {url}: ({err}).")
+            return []
+        return _parse_html_table_postings(html_text, url)
+
     try:
-        response = requests.get(url, headers=headers, timeout=12)
+        response = requests.get(
+            url, headers=headers, timeout=REQUEST_TIMEOUT_SECONDS
+        )
         response.raise_for_status()
-
-        soup = BeautifulSoup(response.text, "html.parser")
-        parsed_jobs = []
-
-        # Example parsing logic: adapt based on target site HTML structure
-        rows = soup.find_all("tr")
-        for row in rows:
-            cols = row.find_all("td")
-            if len(cols) >= 4:
-                # Extract the application link
-                link_tag = row.find("a", href=True)
-                parsed_jobs.append({
-                    "company": cols[0].get_text(strip=True),
-                    "title": cols[1].get_text(strip=True),
-                    "location": cols[2].get_text(strip=True),
-                    "date_added": parse_posted_date(cols[3].get_text(strip=True)),
-                    "link": link_tag["href"]if link_tag else "#",
-                    "source_url":url,
-                })
-
-        return parsed_jobs
+        return _parse_html_table_postings(response.text, url)
     except Exception as e:
         print(f"Notice: Could not fetch {url}: ({e}).")
         return []
 
-def send_email_alert(new_postings, recipient=None):
-    """Sends an HTML formatted email summary of newly added job postings."""
-    if not new_postings:
-        return
 
-    target_recipient = recipient if recipient else RECEIVER_EMAIL
-    subject = f"{len(new_postings)} New Internship Postings Detected!"
+# Resolves active SMTP sender credentials from module config or environment.
+def _resolve_smtp_credentials():
+    """Returns (sender_email, sender_password) for Gmail SMTP login."""
+    default_email = "your_email@gmail.com"
+    default_pass = "your_app_password"
+    sender = (
+        SENDER_EMAIL
+        if SENDER_EMAIL != default_email
+        else os.getenv("ALERT_EMAIL", default_email)
+    )
+    password = (
+        SENDER_PASSWORD
+        if SENDER_PASSWORD != default_pass
+        else os.getenv("ALERT_PASSWORD", default_pass)
+    )
+    return sender, password
 
-    html_rows = "".join([
-        f""" 
-            <tr>
-                <td><b>{job['company']}</b></td>
-                <td>{job['title']}</td>
-                <td>{job['location']}</td>
-                <td>{job['date_added']}</td>
-                <td style="text-align: center;">
-                    <a href="{job['link']}" target="_blank"
-                        style="background-color: #2a8a5e; color:white; padding: 6px 12px;"
-                        " text-decoration: none; border-radius: 4px; font-weight: bold; "
-                        "display: inline-block;">
-                        Apply now
-                    </a>
-                </td>
-            </tr>
-            """
-        for job in new_postings
-    ])
 
-    html_content = f"""
-        <h2>New Internship Postings Added:</h2>
-        <table border="1" cellpadding="8" cellspacing="0" style="border-collapse: collapse;">
-            <tr style="background-color: #f2f2f2;">
-                <th>Company</th>
-                <th>Role Title</th>
-                <th>Location</th>
-                <th>Date Added</th>
-                <th>Action</th>
-            </tr>
-            {html_rows}
-        </table>
-        """
+# Sends a MIME HTML/text email through Gmail SMTP with validation.
+def _send_smtp_message(recipient, subject, html_content, plain_text=""):
+    """Delivers an email via SMTP and returns True on success."""
+    is_valid, clean_recipient, err = validate_email_address(recipient)
+    if not is_valid:
+        print(f"Blocked invalid email recipient: {err}")
+        return False
+
+    sender_email, sender_password = _resolve_smtp_credentials()
+    if (
+        not sender_email
+        or not sender_password
+        or sender_email == "your_email@gmail.com"
+        or sender_password == "your_app_password"
+    ):
+        print("SMTP credentials are not configured.")
+        return False
 
     msg = MIMEMultipart("alternative")
     msg["Subject"] = subject
-    msg["From"] = SENDER_EMAIL
-    msg["To"] = target_recipient
+    msg["From"] = sender_email
+    msg["To"] = clean_recipient
+    if plain_text:
+        msg.attach(MIMEText(plain_text, "plain"))
     msg.attach(MIMEText(html_content, "html"))
 
     try:
         with smtplib.SMTP("smtp.gmail.com", 587) as server:
             server.starttls()
-            server.login(SENDER_EMAIL, SENDER_PASSWORD)
-            server.sendmail(SENDER_EMAIL, target_recipient, msg.as_string())
-        print(f"Alert email successfully sent to {target_recipient}")
+            server.login(sender_email, sender_password)
+            server.sendmail(sender_email, clean_recipient, msg.as_string())
+        print(f"Email successfully sent to {clean_recipient}")
+        return True
     except Exception as e:
-        print(f"Failed to send email alert: {e}")
+        print(f"Failed to send email: {e}")
+        return False
+
+
+# Sends a verification email containing both a 6-digit OTP and optional link.
+def send_verification_email(recipient, code, verify_url=""):
+    """Sends an ownership verification email with code and link."""
+    safe_code = html.escape(str(code))
+    link_block = ""
+    plain_link = ""
+    if verify_url:
+        safe_url = html.escape(verify_url, quote=True)
+        link_block = (
+            f'<p style="margin: 16px 0;">'
+            f'<a href="{safe_url}" target="_blank" '
+            f'style="background-color: #2a8a5e; color: white; '
+            f'padding: 10px 18px; text-decoration: none; '
+            f'border-radius: 6px; font-weight: bold;">'
+            f"Verify Email Address</a></p>"
+            f'<p style="font-size: 12px; color: #555;">'
+            f"Or copy this link: {safe_url}</p>"
+        )
+        plain_link = f"\nOr open this verification link:\n{verify_url}\n"
+
+    html_content = (
+        "<h2>Verify Your Email for Internship Tracker</h2>"
+        "<p>Enter this 6-digit verification code on the dashboard:</p>"
+        f'<div style="font-size: 28px; font-weight: bold; '
+        f'letter-spacing: 6px; padding: 12px 18px; '
+        f'background: #f4f6f8; display: inline-block; border-radius: 6px;">'
+        f"{safe_code}</div>"
+        f"{link_block}"
+        "<p>This code and link expire in 10 minutes.</p>"
+    )
+    plain_text = (
+        "Verify Your Email for Internship Tracker\n\n"
+        f"Verification code: {code}\n"
+        f"{plain_link}\n"
+        "Expires in 10 minutes."
+    )
+    return _send_smtp_message(
+        recipient,
+        "Your Internship Tracker Verification Code",
+        html_content,
+        plain_text=plain_text,
+    )
+
+
+# Formats a single escaped HTML table row for an internship alert email.
+def _format_alert_row(job):
+    """Builds an HTML-escaped table row for one posting."""
+    company = html.escape(str(job.get("company", "")))
+    title = html.escape(str(job.get("title", "")))
+    location = html.escape(str(job.get("location", "")))
+    date_added = html.escape(str(job.get("date_added", "")))
+    safe_link = html.escape(
+        _sanitize_job_link("https://", job.get("link", "#")), quote=True
+    )
+    return (
+        "<tr>"
+        f"<td><b>{company}</b></td>"
+        f"<td>{title}</td>"
+        f"<td>{location}</td>"
+        f"<td>{date_added}</td>"
+        '<td style="text-align: center;">'
+        f'<a href="{safe_link}" target="_blank" '
+        'style="background-color: #2a8a5e; color: white; '
+        "padding: 6px 12px; text-decoration: none; border-radius: 4px; "
+        'font-weight: bold; display: inline-block;">Apply now</a>'
+        "</td></tr>"
+    )
+
+
+def send_email_alert(new_postings, recipient=None, verified=False):
+    """Sends an HTML formatted email summary of newly added job postings."""
+    if not new_postings:
+        return False
+
+    if is_demo_mode():
+        if not verified or not recipient:
+            print("Demo mode: email alerts require verified ownership.")
+            return False
+        target_recipient = recipient
+    else:
+        target_recipient = recipient if recipient else RECEIVER_EMAIL
+
+    subject = f"{len(new_postings)} New Internship Postings Detected!"
+    html_rows = "".join(_format_alert_row(job) for job in new_postings)
+    html_content = (
+        "<h2>New Internship Postings Added:</h2>"
+        '<table border="1" cellpadding="8" cellspacing="0" '
+        'style="border-collapse: collapse;">'
+        '<tr style="background-color: #f2f2f2;">'
+        "<th>Company</th><th>Role Title</th><th>Location</th>"
+        "<th>Date Added</th><th>Action</th></tr>"
+        f"{html_rows}</table>"
+    )
+    return _send_smtp_message(target_recipient, subject, html_content)
 
 def process_and_notify():
+    if is_demo_mode():
+        print("Demo mode active: automated DB/email pipeline skipped.")
+        return
+
     # Checks if the automation is enabled
     if not is_scraper_enabled():
         print(

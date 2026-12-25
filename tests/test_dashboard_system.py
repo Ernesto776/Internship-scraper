@@ -1,0 +1,207 @@
+"""System tests verifying Dashboard.py end-to-end in verified demo mode."""
+
+import os
+import socket
+import unittest
+from unittest.mock import MagicMock, patch
+from urllib.parse import parse_qs, urlparse
+from streamlit.testing.v1 import AppTest
+import email_verifier
+
+DASHBOARD_PATH = os.path.abspath(
+    os.path.join(os.path.dirname(__file__), "..", "Dashboard.py")
+)
+
+DEMO_HTML = """
+<table>
+    <tr>
+        <td>Orbit Labs</td>
+        <td>Security Intern</td>
+        <td>Remote</td>
+        <td>today</td>
+        <td><a href="https://orbit.example/apply">Apply</a></td>
+    </tr>
+    <tr>
+        <td>Helios Data</td>
+        <td>Backend Intern</td>
+        <td>Austin, TX</td>
+        <td>today</td>
+        <td><a href="https://helios.example/apply">Apply</a></td>
+    </tr>
+</table>
+"""
+
+
+class TestDashboardSystem(unittest.TestCase):
+    """End-to-end Streamlit AppTest checks for Dashboard.py in demo mode."""
+
+    # Resets verifier caches before each system test.
+    def setUp(self):
+        """Clears rate limiter and nonce caches before running AppTest."""
+        email_verifier.reset_verifier_state()
+
+    # Verifies guest boot starts empty and filters after scraping.
+    @patch.dict(
+        os.environ, {"DEMO_MODE": "true", "DATABASE_URL": ""}, clear=False
+    )
+    @patch("url_guard.requests.get")
+    @patch("url_guard.socket.getaddrinfo")
+    def test_guest_boot_and_keyword_filter(self, mock_dns, mock_get):
+        """Boots empty in guest mode, scrapes site, and filters postings."""
+        mock_dns.return_value = [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))
+        ]
+        ok_resp = MagicMock()
+        ok_resp.is_redirect = False
+        ok_resp.is_permanent_redirect = False
+        ok_resp.encoding = "utf-8"
+        ok_resp.iter_content.return_value = [DEMO_HTML.encode("utf-8")]
+        mock_get.return_value = ok_resp
+
+        at = AppTest.from_file(DASHBOARD_PATH, default_timeout=15)
+        at.run()
+
+        self.assertEqual(len(at.exception), 0)
+        self.assertGreater(len(at.info), 0)
+        self.assertIn("verify", at.info[0].value.lower())
+        self.assertEqual(int(at.metric[0].value), 0)
+
+        at.sidebar.text_area[0].set_value("https://orbit.example/board")
+        at.sidebar.button[1].click().run()
+        self.assertEqual(int(at.metric[0].value), 2)
+
+        at.text_input[0].set_value("Orbit Labs").run()
+        self.assertEqual(len(at.exception), 0)
+        self.assertEqual(int(at.metric[0].value), 1)
+
+    # Exercises 6-digit OTP verification and verified alert sending via UI.
+    @patch.dict(
+        os.environ,
+        {
+            "DEMO_MODE": "true",
+            "DATABASE_URL": "",
+            "ALERT_EMAIL": "sender@example.com",
+            "ALERT_PASSWORD": "app-password",
+            "APP_BASE_URL": "https://demo.streamlit.app",
+        },
+        clear=False,
+    )
+    @patch("Scraper.smtplib.SMTP")
+    def test_otp_verification_unlocks_alerts(self, mock_smtp):
+        """Sends OTP email, verifies code in UI, and emails results."""
+        smtp_inst = MagicMock()
+        mock_smtp.return_value.__enter__.return_value = smtp_inst
+
+        captured_codes = []
+        orig_send = email_verifier.issue_verification_challenge
+
+        def spy_issue(email, base_url="", now_ts=None):
+            challenge, code, url = orig_send(
+                email, base_url=base_url, now_ts=now_ts
+            )
+            captured_codes.append(code)
+            return challenge, code, url
+
+        with patch(
+            "demo_service.issue_verification_challenge", side_effect=spy_issue
+        ):
+            at = AppTest.from_file(DASHBOARD_PATH, default_timeout=15)
+            at.run()
+            at.session_state["demo_postings"] = [{
+                "company": "Orbit Labs",
+                "title": "Security Intern",
+                "location": "Remote",
+                "date_added": "Dec-25-2026",
+                "link": "https://orbit.example/apply",
+                "source_url": "https://orbit.example/board",
+                "scraped_at": "2026-12-25 12:00:00",
+            }]
+            at.sidebar.text_input[0].set_value("visitor@example.com")
+            at.sidebar.button[0].click().run()
+
+        self.assertEqual(len(at.exception), 0)
+        self.assertEqual(len(captured_codes), 1)
+        self.assertEqual(len(at.sidebar.text_input), 2)
+
+        at.sidebar.text_input[1].set_value(captured_codes[0])
+        at.sidebar.button[1].click().run()
+
+        self.assertEqual(len(at.exception), 0)
+        self.assertEqual(
+            at.session_state["verified_email"], "visitor@example.com"
+        )
+        self.assertGreater(len(at.success), 0)
+
+        # Trigger sending current results to verified address.
+        at.sidebar.button[0].click().run()
+        self.assertEqual(len(at.exception), 0)
+        self.assertEqual(smtp_inst.sendmail.call_count, 2)
+
+    # Exercises ?verify_token=... magic link auto-verification on load.
+    @patch.dict(
+        os.environ,
+        {
+            "DEMO_MODE": "true",
+            "DATABASE_URL": "",
+            "VERIFICATION_SECRET": "system-test-secret-xyz",
+        },
+        clear=False,
+    )
+    def test_magic_link_query_param_verifies_session(self):
+        """Auto-verifies session when valid ?verify_token is supplied."""
+        _, _, url = email_verifier.issue_verification_challenge(
+            "linkuser@example.com", base_url="https://demo.streamlit.app"
+        )
+        token = parse_qs(urlparse(url).query)["verify_token"][0]
+
+        at = AppTest.from_file(DASHBOARD_PATH, default_timeout=15)
+        at.query_params["verify_token"] = token
+        at.run()
+
+        self.assertEqual(len(at.exception), 0)
+        self.assertEqual(
+            at.session_state["verified_email"], "linkuser@example.com"
+        )
+        self.assertNotIn("verify_token", at.query_params)
+        self.assertGreater(len(at.success), 0)
+
+    # Verifies live scraping updates table and private URLs show warnings.
+    @patch.dict(
+        os.environ, {"DEMO_MODE": "true", "DATABASE_URL": ""}, clear=False
+    )
+    @patch("url_guard.requests.get")
+    @patch("url_guard.socket.getaddrinfo")
+    def test_live_scrape_and_private_url_block(self, mock_dns, mock_get):
+        """Scrapes valid public URL and warns when private URL is entered."""
+        def dns_side_effect(host, _port):
+            ip = "127.0.0.1" if host == "127.0.0.1" else "93.184.216.34"
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, 0))]
+
+        mock_dns.side_effect = dns_side_effect
+        ok_resp = MagicMock()
+        ok_resp.is_redirect = False
+        ok_resp.is_permanent_redirect = False
+        ok_resp.encoding = "utf-8"
+        ok_resp.iter_content.return_value = [DEMO_HTML.encode("utf-8")]
+        mock_get.return_value = ok_resp
+
+        at = AppTest.from_file(DASHBOARD_PATH, default_timeout=15)
+        at.run()
+        before_count = int(at.metric[0].value)
+
+        at.sidebar.text_area[0].set_value("https://orbit.example/board")
+        at.sidebar.button[1].click().run()
+        self.assertEqual(len(at.exception), 0)
+        self.assertEqual(int(at.metric[0].value), before_count + 2)
+
+        # Reset cooldown so private URL check runs cleanly.
+        at.session_state["last_scrape_ts"] = 0.0
+        at.sidebar.text_area[0].set_value("http://127.0.0.1:8000")
+        at.sidebar.button[1].click().run()
+        self.assertTrue(
+            any("blocked" in w.value.lower() for w in at.sidebar.warning)
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

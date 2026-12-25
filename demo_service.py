@@ -1,0 +1,233 @@
+"""Backend business logic for the ephemeral public demo mode."""
+
+from datetime import datetime
+import time
+import pandas as pd
+from config import (
+    ALERT_COOLDOWN_SECONDS,
+    SCRAPE_COOLDOWN_SECONDS,
+    get_app_base_url,
+)
+from db import fetch_postings_readonly, has_database_config
+from email_verifier import (
+    check_send_limit,
+    issue_verification_challenge,
+    record_send_timestamp,
+)
+from Scraper import fetch_postings, send_email_alert, send_verification_email
+from url_guard import validate_public_url
+
+POSTING_COLUMNS = [
+    "company",
+    "title",
+    "location",
+    "date_added",
+    "link",
+    "source_url",
+    "scraped_at",
+]
+
+
+# Loads initial postings read-only from DB when configured, else empty.
+def get_initial_demo_postings():
+    """Returns initial postings for demo startup without DB writes."""
+    if has_database_config():
+        rows = fetch_postings_readonly()
+        if rows:
+            return rows
+    return []
+
+
+# Parses newline- or comma-separated URLs into a deduplicated list.
+def parse_url_lines(raw_text):
+    """Splits and normalizes unique non-empty URL strings."""
+    if not raw_text:
+        return []
+    seen = set()
+    urls = []
+    for item in raw_text.replace("\n", ",").split(","):
+        cleaned = item.strip()
+        if not cleaned or cleaned in seen:
+            continue
+        seen.add(cleaned)
+        urls.append(cleaned)
+    return urls
+
+
+# Enforces a per-session cooldown between live scrape or alert actions.
+def check_cooldown(
+    last_action_ts, now_ts=None, cooldown=SCRAPE_COOLDOWN_SECONDS
+):
+    """Returns (allowed, seconds_remaining) for rate-limiting actions."""
+    if not last_action_ts:
+        return True, 0
+    current = now_ts if now_ts is not None else time.time()
+    elapsed = current - float(last_action_ts)
+    if elapsed >= cooldown:
+        return True, 0
+    remaining = max(1, int(cooldown - elapsed + 0.999))
+    return False, remaining
+
+
+# Builds a normalized deduplication key for an internship posting.
+def _posting_key(job):
+    """Creates a case-insensitive identity tuple for a posting."""
+    return (
+        str(job.get("company", "")).strip().lower(),
+        str(job.get("title", "")).strip().lower(),
+        str(job.get("location", "")).strip().lower(),
+    )
+
+
+# Merges newly scraped postings into session records without duplicates.
+def merge_unique_postings(existing, incoming):
+    """Prepends unseen postings and returns (merged, added_count, new_rows)."""
+    seen = {_posting_key(job) for job in existing}
+    new_items = []
+    timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+    for job in incoming:
+        key = _posting_key(job)
+        if key in seen:
+            continue
+        seen.add(key)
+        entry = dict(job)
+        entry.setdefault("scraped_at", timestamp)
+        new_items.append(entry)
+
+    return new_items + list(existing), len(new_items), new_items
+
+
+# Validates and scrapes one or more URLs into ephemeral session state.
+def scrape_demo_urls(raw_urls, existing_postings, fetch_fn=fetch_postings):
+    """Scrapes validated public URLs without touching DB or SMTP."""
+    urls = parse_url_lines(raw_urls)
+    if not urls:
+        return existing_postings, 0, [], ["Please enter at least one URL."]
+
+    collected = []
+    notices = []
+
+    for url in urls:
+        is_valid, err = validate_public_url(url)
+        if not is_valid:
+            notices.append(f"Blocked '{url}': {err}")
+            continue
+        rows = fetch_fn(url, validate_url=True)
+        if not rows:
+            notices.append(
+                f"No HTML table postings found at '{url}'. "
+                "Only static <table> job boards are supported."
+            )
+            continue
+        collected.extend(rows)
+
+    merged, added_count, new_rows = merge_unique_postings(
+        existing_postings, collected
+    )
+    return merged, added_count, new_rows, notices
+
+
+# Converts posting dicts into a consistently structured DataFrame.
+def postings_to_dataframe(postings):
+    """Builds a normalized DataFrame from session posting dicts."""
+    if not postings:
+        return pd.DataFrame(columns=POSTING_COLUMNS)
+    df = pd.DataFrame(postings)
+    for col in POSTING_COLUMNS:
+        if col not in df.columns:
+            df[col] = ""
+    return df[POSTING_COLUMNS]
+
+
+# Returns dropdown options for filtering postings by source website.
+def get_source_options(df):
+    """Extracts unique non-empty source site labels for UI filtering."""
+    if df.empty or "source_url" not in df.columns:
+        return ["All Sites"]
+    sources = sorted(
+        {str(val).strip() for val in df["source_url"] if str(val).strip()}
+    )
+    return ["All Sites"] + sources
+
+
+# Filters the postings DataFrame by keyword and source site.
+def filter_postings_df(df, query="", source_filter="All Sites"):
+    """Filters postings across company, title, location, and source."""
+    if df.empty:
+        return df
+
+    filtered = df
+    if source_filter and source_filter != "All Sites":
+        filtered = filtered[filtered["source_url"] == source_filter]
+
+    cleaned_query = (query or "").strip().lower()
+    if not cleaned_query:
+        return filtered
+
+    search_cols = ["company", "title", "location", "source_url"]
+    mask = pd.Series(False, index=filtered.index)
+    for col in search_cols:
+        if col in filtered.columns:
+            col_text = filtered[col].astype(str).str.lower()
+            mask = mask | col_text.str.contains(cleaned_query, regex=False)
+    return filtered[mask]
+
+
+# Issues a verification challenge and emails both 6-digit code and link.
+def request_email_verification(
+    email, send_fn=send_verification_email, base_url=None
+):
+    """Validates rate limits, sends verification email, returns challenge."""
+    allowed, _wait, limit_msg = check_send_limit(email)
+    if not allowed:
+        return False, None, limit_msg
+
+    resolved_base = (
+        get_app_base_url() if base_url is None else base_url
+    )
+    try:
+        challenge, code, verify_url = issue_verification_challenge(
+            email, base_url=resolved_base
+        )
+    except ValueError as exc:
+        return False, None, str(exc)
+
+    sent = send_fn(challenge["email"], code, verify_url=verify_url)
+    if not sent:
+        return False, None, (
+            "Failed to send verification email. Check SMTP configuration."
+        )
+
+    record_send_timestamp(challenge["email"])
+    return True, challenge, (
+        f"Verification email sent to {challenge['email']}! "
+        "Enter the 6-digit code or click the link in your email."
+    )
+
+
+# Sends internship alerts to a verified session email with cooldown checks.
+def send_verified_demo_alert(
+    postings, verified_email, last_alert_ts=0.0, alert_fn=send_email_alert
+):
+    """Sends alert email for postings to a verified address if allowed."""
+    if not verified_email:
+        return False, last_alert_ts, "Verify your email first to send alerts."
+    if not postings:
+        return False, last_alert_ts, "No postings available to send."
+
+    allowed, remaining = check_cooldown(
+        last_alert_ts, cooldown=ALERT_COOLDOWN_SECONDS
+    )
+    if not allowed:
+        return False, last_alert_ts, (
+            f"Please wait {remaining}s before sending another alert email."
+        )
+
+    sent = alert_fn(postings, recipient=verified_email, verified=True)
+    if not sent:
+        return False, last_alert_ts, "Could not send alert email."
+
+    return True, time.time(), (
+        f"Sent {len(postings)} posting(s) to {verified_email}!"
+    )

@@ -63,4 +63,11 @@ Create a `.env` file in the project root directory with the following configurat
 3. Click the `New Repository Secret` button and insert the key (example: `ALERT_EMAIL`), and the value (example: exampleEmail@email.com), one at a time (Do this for the ALERT_EMAIL, ALERT_PASSWORD, ALERT_RECEIVER, and DATABASE_URL [use external database URL])
 4. Once completed, to go run go to, Actions > Automated Internship Scraper > Run Workflow > Run Workflow
 
-If you want to visit the GUI version visit the Render website and in your project go to the web service created earlier and hit the purple url link or you can also go to Manual Deploy > Deploy latest commit 
+If you want to visit the GUI version visit the Render website and in your project go to the web service created earlier and hit the purple url link or you can also go to Manual Deploy > Deploy latest commit
+
+---
+
+### How Spam Protection & Email Verification Work
+- **Guest Access:** Visitors can immediately search/scrape compatible public HTML table boards and inspect results + Plotly graphs in their session (`st.session_state`).
+- **Ownership Verification (Code + Link):** Entering an email sends a single verification message containing both a **6-digit one-time code** and a **clickable HMAC-signed link** (`?verify_token=...`). Completing either unlocks email alerts for that session.
+- **Abuse Controls:** Verification sends are throttled by per-email cooldowns and sliding-window caps, codes expire after 10 minutes (`5` max attempts), verification links are single-use, outbound scrape URLs are validated by `url_guard.py` against SSRF, and alert email fields are HTML-escaped. 

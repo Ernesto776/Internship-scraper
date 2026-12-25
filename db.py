@@ -8,11 +8,19 @@ from psycopg2.extras import RealDictCursor
 load_dotenv()
 
 DATABASE_URL = os.getenv("DATABASE_URL")
-if not DATABASE_URL:
-    raise ValueError("DATABASE_URL IS MISSING")
+
+
+# Checks whether a PostgreSQL connection string is configured.
+def has_database_config():
+    """Returns True when DATABASE_URL is available in the environment."""
+    return bool(os.getenv("DATABASE_URL") or DATABASE_URL)
+
 
 def get_connection():
-    return psycopg2.connect(DATABASE_URL)
+    db_url = os.getenv("DATABASE_URL") or DATABASE_URL
+    if not db_url:
+        raise ValueError("DATABASE_URL IS MISSING")
+    return psycopg2.connect(db_url)
 
 def init_db():
     # The central scheme initialization for PostgreSQL
@@ -99,3 +107,24 @@ def parse_posted_date(age_str):
         return age_str 
     else: 
         return today.strftime("%b-%d-%Y")
+
+
+# Reads stored job postings without mutating tables, returning [] on error.
+def fetch_postings_readonly():
+    """Fetches job postings read-only for demo startup when DB is present."""
+    if not has_database_config():
+        return []
+    try:
+        conn = get_connection()
+        cursor = conn.cursor(cursor_factory=RealDictCursor)
+        cursor.execute(
+            "SELECT company, title, location, date_added, link, "
+            "source_url, scraped_at FROM job_postings;"
+        )
+        rows = [dict(row) for row in cursor.fetchall()]
+        cursor.close()
+        conn.close()
+        return rows
+    except Exception as exc:
+        print(f"Read-only DB fetch notice: {exc}")
+        return []

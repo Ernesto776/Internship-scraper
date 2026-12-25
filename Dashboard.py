@@ -1,16 +1,73 @@
+"""Interactive Streamlit UI for the Internship Tracker & Analytics app."""
+
+import time
 import warnings
 import pandas as pd
 import plotly.express as px
 import streamlit as st
+from config import (
+    DEMO_BANNER_UNVERIFIED,
+    DEMO_BANNER_VERIFIED,
+    PRESET_DEMO_URLS,
+    is_demo_mode,
+)
 from db import get_connection, get_scraper_status, init_db, set_scraper_status
+from demo_service import (
+    check_cooldown,
+    filter_postings_df,
+    get_initial_demo_postings,
+    get_source_options,
+    postings_to_dataframe,
+    request_email_verification,
+    scrape_demo_urls,
+    send_verified_demo_alert,
+)
+from email_verifier import verify_magic_token, verify_otp_code
 from Scraper import process_and_notify
 
-st.set_page_config(page_title="Internship Tracker & Analytics", layout="wide")  
+st.set_page_config(page_title="Internship Tracker & Analytics", layout="wide")
 
-init_db()
+# Paste inline <svg>...</svg> markup into any slot below to display custom
+# icons once ready.
+SVG_ICON_PLACEHOLDERS = {
+    "verified_badge": "",
+    "guest_badge": "",
+    "active_badge": "",
+    "paused_badge": "",
+    "email_alert": "",
+    "send_verification": "",
+    "verify_code": "",
+    "search_scrape": "",
+    "clear_results": "",
+    "save_settings": "",
+    "run_check": "",
+}
 
+
+# Renders an optional inline SVG icon above a sidebar control when provided.
+def _render_svg_slot(icon_key):
+    """Renders custom inline SVG markup if configured in placeholders."""
+    svg_markup = SVG_ICON_PLACEHOLDERS.get(icon_key, "").strip()
+    if svg_markup:
+        st.sidebar.markdown(svg_markup, unsafe_allow_html=True)
+
+
+# Renders the sidebar status line with an optional SVG badge placeholder.
+def _render_sidebar_status(icon_key, status_label):
+    """Displays status text alongside an optional inline SVG icon."""
+    svg_markup = SVG_ICON_PLACEHOLDERS.get(icon_key, "").strip()
+    if svg_markup:
+        st.sidebar.markdown(
+            f"{svg_markup} **Status:** {status_label}",
+            unsafe_allow_html=True,
+        )
+    else:
+        st.sidebar.markdown(f"**Status:** {status_label}")
+
+
+# Checks whether the PostgreSQL job_postings table has zero rows.
 def is_db_empty():
-    # Returns true if Database empty
+    """Returns True if the job_postings table is empty or unreadable."""
     try:
         conn = get_connection()
         cursor = conn.cursor()
@@ -18,79 +75,289 @@ def is_db_empty():
         count = cursor.fetchone()[0]
         cursor.close()
         conn.close()
-        return count == 0   
+        return count == 0
     except Exception as e:
         print(f"Error checking DB row count: {e}")
         return True
 
-if "scraper_thread_started" not in st.session_state:
-    st.session_state["scraper_thread_started"] = True
 
-    # Checks if empty on a cold boot
-    if is_db_empty():
-        with st.spinner(
-            "First boot detected! Initializing database with Internships!"
-        ):
-            process_and_notify()          
+# Initializes per-visitor session storage for public demo runs.
+def _init_demo_session():
+    """Seeds demo postings, verification keys, and cooldown timestamps."""
+    defaults = {
+        "demo_postings": get_initial_demo_postings,
+        "last_scrape_ts": lambda: 0.0,
+        "last_alert_ts": lambda: 0.0,
+        "verified_email": lambda: "",
+        "pending_verification": lambda: None,
+    }
+    for key, factory in defaults.items():
+        if key not in st.session_state:
+            st.session_state[key] = factory()
 
-# Sidebar control panel using db.py
-st.sidebar.title("Control Panel")
-current_status = get_scraper_status("scraper_status", "active")
-is_active = current_status == "active"
 
-st.sidebar.markdown(
-    f"**Status:** {'🟢 ACTIVE' if is_active else '🔴 PAUSED'}"
-)
-if st.sidebar.button("Pause Notifications" if is_active else "Resume Scraper"):
-    new_status = "paused" if is_active else "active"
-    set_scraper_status("scraper_status", new_status)
-    st.sidebar.info(f"Status changed to {new_status.upper()}!")
+# Processes an incoming ?verify_token=... query parameter if present.
+def _process_query_verification():
+    """Verifies email ownership when a visitor opens a magic link."""
+    token = st.query_params.get("verify_token")
+    if not token:
+        return
+    if isinstance(token, list):
+        token = token[0] if token else ""
+
+    ok, verified_addr, msg = verify_magic_token(token)
+    if ok:
+        st.session_state["verified_email"] = verified_addr
+        st.session_state["pending_verification"] = None
+        st.session_state["verify_notice"] = ("success", msg)
+    else:
+        st.session_state["verify_notice"] = ("error", msg)
+
+    st.query_params.clear()
+
+
+# Displays any saved verification or scrape feedback in the sidebar.
+def _show_sidebar_feedback():
+    """Renders stored verification and scrape notices after reruns."""
+    verify_notice = st.session_state.pop("verify_notice", None)
+    if verify_notice:
+        level, text = verify_notice
+        if level == "success":
+            st.sidebar.success(text)
+        else:
+            st.sidebar.error(text)
+
+    feedback = st.session_state.pop("demo_feedback", None)
+    if not feedback:
+        return
+    added, notices, alert_msg = feedback
+    if added > 0:
+        st.sidebar.success(
+            f"Added {added} new posting(s) to this session."
+        )
+    if alert_msg:
+        st.sidebar.info(alert_msg)
+    for note in notices:
+        st.sidebar.warning(note)
+
+
+# Handles sending a 6-digit code and verification link to a visitor email.
+def _handle_send_verification(email_input):
+    """Triggers verification email delivery and updates pending challenge."""
+    with st.spinner("Sending verification email..."):
+        ok, challenge, msg = request_email_verification(email_input)
+    if ok:
+        st.session_state["pending_verification"] = challenge
+        st.session_state["verify_notice"] = ("success", msg)
+    else:
+        st.session_state["verify_notice"] = ("error", msg)
     st.rerun()
 
-st.sidebar.markdown("---")
 
-# Adds UI control to allow users to update information
-with st.sidebar.expander("Settings & Configurations", expanded=True):
-    # Update information, placeholder info added
-    current_urls = get_scraper_status("target_urls", "")
-    current_email = get_scraper_status("receiver_email", "")
+# Handles 6-digit OTP submission from the sidebar verification form.
+def _handle_code_verification(code_input):
+    """Validates submitted 6-digit code and unlocks verified session."""
+    challenge = st.session_state.get("pending_verification")
+    ok, updated_challenge, msg = verify_otp_code(challenge, code_input)
+    st.session_state["pending_verification"] = updated_challenge
+    if ok:
+        st.session_state["verified_email"] = challenge["email"]
+        st.session_state["verify_notice"] = ("success", msg)
+    else:
+        st.session_state["verify_notice"] = ("error", msg)
+    st.rerun()
 
-    updated_urls = st.text_area(
-        "Target URLs (One link per line):",
-        value=current_urls,
-        placeholder="https://example.com/target-page",
-        height=120,
-        help="Paste internship URLs here."
+
+# Renders email verification and verified alert controls in demo sidebar.
+def _render_demo_email_section():
+    """Shows either verification flow or unlocked alert controls."""
+    st.sidebar.subheader("Email Alerts & Verification")
+    verified_email = st.session_state.get("verified_email", "")
+
+    if verified_email:
+        st.sidebar.success(f"Verified: {verified_email}")
+        st.sidebar.checkbox(
+            "Auto-email new scraped postings",
+            value=True,
+            key="demo_auto_email",
+        )
+        _render_svg_slot("email_alert")
+        if st.sidebar.button("Email Current Results Now"):
+            ok, new_ts, msg = send_verified_demo_alert(
+                st.session_state["demo_postings"],
+                verified_email,
+                st.session_state.get("last_alert_ts", 0.0),
+            )
+            st.session_state["last_alert_ts"] = new_ts
+            level = "success" if ok else "error"
+            st.session_state["verify_notice"] = (level, msg)
+            st.rerun()
+        if st.sidebar.button("Sign Out / Change Email"):
+            st.session_state["verified_email"] = ""
+            st.session_state["pending_verification"] = None
+            st.rerun()
+        return
+
+    email_input = st.sidebar.text_input(
+        "Email address to verify:",
+        placeholder="you@example.com",
+        help="Receive a 6-digit code and link to unlock email alerts.",
+    )
+    _render_svg_slot("send_verification")
+    if st.sidebar.button("Send Verification Code & Link"):
+        _handle_send_verification(email_input)
+
+    if st.session_state.get("pending_verification"):
+        code_input = st.sidebar.text_input(
+            "Enter 6-digit code:",
+            placeholder="123456",
+            max_chars=6,
+        )
+        _render_svg_slot("verify_code")
+        if st.sidebar.button("Verify Code"):
+            _handle_code_verification(code_input)
+
+
+# Executes a rate-limited demo scrape and optionally emails new postings.
+def _handle_demo_scrape(urls_input):
+    """Scrapes URLs in memory, triggers verified alerts, and refreshes."""
+    allowed, remaining = check_cooldown(
+        st.session_state.get("last_scrape_ts", 0.0)
+    )
+    if not allowed:
+        st.sidebar.warning(
+            f"Please wait {remaining}s before running another scrape."
+        )
+        return
+
+    with st.spinner("Searching target site..."):
+        updated, added, new_rows, notices = scrape_demo_urls(
+            urls_input, st.session_state["demo_postings"]
+        )
+    st.session_state["demo_postings"] = updated
+    st.session_state["last_scrape_ts"] = time.time()
+
+    alert_msg = _maybe_send_auto_alert(new_rows)
+    st.session_state["demo_feedback"] = (added, notices, alert_msg)
+    st.rerun()
+
+
+# Sends an automatic alert for newly scraped rows when verified & enabled.
+def _maybe_send_auto_alert(new_rows):
+    """Delivers alert email for new_rows if session is verified."""
+    verified_email = st.session_state.get("verified_email", "")
+    auto_send = st.session_state.get("demo_auto_email", True)
+    if not new_rows or not verified_email or not auto_send:
+        return ""
+    ok, new_ts, msg = send_verified_demo_alert(
+        new_rows,
+        verified_email,
+        st.session_state.get("last_alert_ts", 0.0),
+    )
+    if ok:
+        st.session_state["last_alert_ts"] = new_ts
+    return msg
+
+
+# Renders sidebar site-search and email controls for public demo mode.
+def _render_demo_sidebar():
+    """Displays verification status, email controls, and site scraping."""
+    st.sidebar.title("Demo Control Panel")
+    verified_email = st.session_state.get("verified_email", "")
+    badge_key = "verified_badge" if verified_email else "guest_badge"
+    status_text = "VERIFIED ACCESS" if verified_email else "GUEST DEMO"
+    _render_sidebar_status(badge_key, status_text)
+    _show_sidebar_feedback()
+    st.sidebar.markdown("---")
+
+    _render_demo_email_section()
+    st.sidebar.markdown("---")
+
+    st.sidebar.subheader("Search Target Websites")
+    preset_label = st.sidebar.selectbox(
+        "Quick-fill compatible site:",
+        options=list(PRESET_DEMO_URLS.keys()),
+    )
+    preset_url = PRESET_DEMO_URLS[preset_label]
+    target_urls = st.sidebar.text_area(
+        "Website URL(s) to Search (one per line):",
+        value=preset_url,
+        placeholder="https://github.com/SimplifyJobs/Summer2027-Internships",
+        height=100,
+        help="Supports public HTML <table> internship boards.",
     )
 
-    updated_email = st.text_input(
-        "Alert receiver email",
-        value=current_email,
-        placeholder="your_email@example.com",
-        help="Input email that will be alerted here."
-    )
+    _render_svg_slot("search_scrape")
+    if st.sidebar.button("Search & Scrape Site"):
+        _handle_demo_scrape(target_urls)
 
-    if st.button("💾 Save Settings"):
-        set_scraper_status("target_urls", updated_urls.strip())
-        set_scraper_status("receiver_email", updated_email.strip())
-        st.success("Settings updated successfully! Implementation will begin on the next run!")
+    _render_svg_slot("clear_results")
+    if st.sidebar.button("Clear Session Results"):
+        st.session_state["demo_postings"] = get_initial_demo_postings()
+        st.session_state.pop("demo_feedback", None)
         st.rerun()
 
-    if st.sidebar.button("🔄 Run Scraping Check Now"):
-        with st.spinner("Scrapping the inserted URLs..."):
+
+# Renders the full production sidebar backed by PostgreSQL settings.
+def _render_prod_sidebar():
+    """Displays scraper toggle, target URLs, and email settings."""
+    st.sidebar.title("Control Panel")
+    current_status = get_scraper_status("scraper_status", "active")
+    is_active = current_status == "active"
+
+    badge_key = "active_badge" if is_active else "paused_badge"
+    status_text = "ACTIVE" if is_active else "PAUSED"
+    _render_sidebar_status(badge_key, status_text)
+    label = "Pause Notifications" if is_active else "Resume Scraper"
+    if st.sidebar.button(label):
+        new_status = "paused" if is_active else "active"
+        set_scraper_status("scraper_status", new_status)
+        st.sidebar.info(f"Status changed to {new_status.upper()}!")
+        st.rerun()
+
+    st.sidebar.markdown("---")
+
+    with st.sidebar.expander("Settings & Configurations", expanded=True):
+        current_urls = get_scraper_status("target_urls", "")
+        current_email = get_scraper_status("receiver_email", "")
+
+        updated_urls = st.text_area(
+            "Target URLs (One link per line):",
+            value=current_urls,
+            placeholder="https://example.com/target-page",
+            height=120,
+            help="Paste internship URLs here.",
+        )
+
+        updated_email = st.text_input(
+            "Alert receiver email",
+            value=current_email,
+            placeholder="your_email@example.com",
+            help="Input email that will be alerted here.",
+        )
+
+        _render_svg_slot("save_settings")
+        if st.button("Save Settings"):
+            set_scraper_status("target_urls", updated_urls.strip())
+            set_scraper_status("receiver_email", updated_email.strip())
+            st.success(
+                "Settings updated! Changes apply on the next run."
+            )
+            st.rerun()
+
+    _render_svg_slot("run_check")
+    if st.sidebar.button("Run Scraping Check Now"):
+        with st.spinner("Scraping the inserted URLs..."):
             process_and_notify()
             st.cache_data.clear()
             st.sidebar.success("Check completed! Dashboard refreshed.")
             st.rerun()
 
-st.sidebar.markdown("---")
 
-# Main dashboard
-st.title("Software Engineer Internship Tracker & Analytics")
-
-# Fetch data from PostgreSQL
+# Fetches job postings from PostgreSQL with short-lived Streamlit caching.
 @st.cache_data(ttl=60)
 def load_data():
+    """Loads job postings from PostgreSQL for production mode."""
     try:
         conn = get_connection()
         with warnings.catch_warnings():
@@ -104,7 +371,7 @@ def load_data():
             )
         return df
     except Exception as e:
-        print(f"Error read from PostgreSQL: {e}")
+        print(f"Error reading from PostgreSQL: {e}")
         return pd.DataFrame(
             columns=[
                 "id",
@@ -113,74 +380,147 @@ def load_data():
                 "location",
                 "date_added",
                 "link",
+                "source_url",
                 "scraped_at",
             ]
         )
 
-try:
-    df = load_data()
 
-    # Top Key Metrics
+# Renders interactive search and source-site filters above the dashboard.
+def _render_search_controls(df):
+    """Lets visitors filter postings by keyword or source site."""
+    col_search, col_site = st.columns([2, 1])
+    with col_search:
+        query = st.text_input(
+            "Search postings",
+            placeholder="Filter by company, role, location, or site...",
+        )
+    with col_site:
+        source_choice = st.selectbox(
+            "Filter by site",
+            options=get_source_options(df),
+        )
+    return filter_postings_df(df, query=query, source_filter=source_choice)
+
+
+# Renders top summary KPI cards for the filtered dataset.
+def _render_metrics(df):
+    """Displays total roles, unique companies, and latest timestamp."""
     col1, col2, col3 = st.columns(3)
     col1.metric("Total Roles Tracked", len(df))
-    col2.metric("Unique Companies", df["company"].nunique() if not df.empty else 0)
-    latest_update = (
-        str(df["scraped_at"].max())
-        if(not df.empty and "scraped_at" in df.columns)
-        else "N/A"
-    )
+    unique_companies = df["company"].nunique() if not df.empty else 0
+    col2.metric("Unique Companies", unique_companies)
+    has_scraped = not df.empty and "scraped_at" in df.columns
+    latest_update = str(df["scraped_at"].max()) if has_scraped else "N/A"
     col3.metric("Latest Update", latest_update)
 
-    st.markdown("---")
 
-    # Data Table View & Analytics (Wrapped in empty state check)
-    if not df.empty:
-        st.subheader("Recent Internship Postings")
-
-        # Adding clickable links
-        display_cols = ["company", "title", "location", "date_added", "link"]
-        available_cols = [c for c in display_cols if c in df.columns]
-        
-        st.dataframe(
-            df[available_cols],
-            column_config={
-                "link": st.column_config.LinkColumn(
-                    "Apply Link", display_text="Apply"
-                ),
-                "date_added": st.column_config.TextColumn("Date Posted"),
-            },
-            width="stretch"
+# Renders the postings table and Plotly Express insights charts.
+def _render_table_and_charts(df, show_source=False):
+    """Displays the postings dataframe and company/location charts."""
+    if df.empty:
+        st.info(
+            "No internship postings loaded yet. Select or enter a website "
+            "URL in the sidebar and click 'Search & Scrape Site'."
         )
+        return
 
-        # Analytics Section
-        st.subheader("Hiring Insights & Metrics")
-        col_left, col_right = st.columns(2)
+    st.subheader("Recent Internship Postings")
+    display_cols = ["company", "title", "location", "date_added", "link"]
+    if show_source:
+        display_cols.append("source_url")
+    available_cols = [c for c in display_cols if c in df.columns]
 
-        with col_left:
-            # Chart 1: Top Companies Hiring
-            top_companies = df["company"].value_counts().head(10).reset_index()
-            top_companies.columns = ["Company", "Openings"]
-            fig1 = px.bar(
-                top_companies,
-                x="Company",
-                y="Openings",
-                title="Top Companies by Openings",
-            )
-            st.plotly_chart(fig1, width="stretch")
+    st.dataframe(
+        df[available_cols],
+        column_config={
+            "link": st.column_config.LinkColumn(
+                "Apply Link", display_text="Apply"
+            ),
+            "date_added": st.column_config.TextColumn("Date Posted"),
+            "source_url": st.column_config.TextColumn("Source Site"),
+        },
+        width="stretch",
+    )
 
-        with col_right:
-            # Chart 2: Top Locations
-            top_locations = df["location"].value_counts().head(10).reset_index()
-            top_locations.columns = ["Location", "Count"]
-            fig2 = px.pie(
-                top_locations,
-                names="Location",
-                values="Count",
-                title="Geographic Distribution",
-            )
-            st.plotly_chart(fig2, width="stretch")
+    st.subheader("Hiring Insights & Metrics")
+    col_left, col_right = st.columns(2)
+
+    with col_left:
+        top_companies = df["company"].value_counts().head(10).reset_index()
+        top_companies.columns = ["Company", "Openings"]
+        fig1 = px.bar(
+            top_companies,
+            x="Company",
+            y="Openings",
+            title="Top Companies by Openings",
+        )
+        st.plotly_chart(fig1, width="stretch")
+
+    with col_right:
+        top_locations = df["location"].value_counts().head(10).reset_index()
+        top_locations.columns = ["Location", "Count"]
+        fig2 = px.pie(
+            top_locations,
+            names="Location",
+            values="Count",
+            title="Geographic Distribution",
+        )
+        st.plotly_chart(fig2, width="stretch")
+
+
+# Initializes production database and triggers cold-boot scrape if empty.
+def _init_prod_session():
+    """Initializes PostgreSQL schema and seeds an empty database once."""
+    init_db()
+    if "scraper_thread_started" in st.session_state:
+        return
+    st.session_state["scraper_thread_started"] = True
+    if is_db_empty():
+        with st.spinner("First boot detected! Initializing database!"):
+            process_and_notify()
+
+
+# Renders the status banner at the top of the demo dashboard.
+def _render_demo_banner():
+    """Shows guest vs. verified status banner in public demo mode."""
+    if st.session_state.get("verified_email"):
+        st.success(DEMO_BANNER_VERIFIED)
     else:
-        st.info("No internship postings found in the database yet!")
+        st.info(DEMO_BANNER_UNVERIFIED)
 
-except Exception as e:
-    st.error(f"Error loading dashboard: {e}")
+
+# Main application entrypoint coordinating demo and production flows.
+def main():
+    """Renders the Internship Tracker & Analytics dashboard."""
+    demo_active = is_demo_mode()
+
+    if demo_active:
+        _init_demo_session()
+        _process_query_verification()
+        _render_demo_sidebar()
+    else:
+        _init_prod_session()
+        _render_prod_sidebar()
+
+    st.sidebar.markdown("---")
+    st.title("Software Engineer Internship Tracker & Analytics")
+
+    if demo_active:
+        _render_demo_banner()
+
+    try:
+        raw_df = (
+            postings_to_dataframe(st.session_state["demo_postings"])
+            if demo_active
+            else load_data()
+        )
+        filtered_df = _render_search_controls(raw_df)
+        _render_metrics(filtered_df)
+        st.markdown("---")
+        _render_table_and_charts(filtered_df, show_source=demo_active)
+    except Exception as e:
+        st.error(f"Error loading dashboard: {e}")
+
+
+main()
