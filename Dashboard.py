@@ -297,7 +297,7 @@ def _render_demo_sidebar():
         value=preset_url,
         placeholder="https://github.com/SimplifyJobs/Summer2027-Internships",
         height=100,
-        help="Supports public HTML <table> internship boards.",
+        help="Supports GitHub internship repos and HTML <table> job boards.",
     )
 
     _render_svg_slot("search_scrape")

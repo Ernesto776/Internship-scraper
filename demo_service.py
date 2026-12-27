@@ -148,8 +148,7 @@ def scrape_demo_urls(raw_urls, existing_postings, fetch_fn=fetch_postings):
         rows = fetch_fn(url, validate_url=True)
         if not rows:
             notices.append(
-                f"No HTML table postings found at '{url}'. "
-                "Only static <table> job boards are supported."
+                f"No internship postings found at '{url}'."
             )
             continue
         collected.extend(rows)

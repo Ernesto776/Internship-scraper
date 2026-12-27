@@ -1,10 +1,12 @@
 """Regression tests protecting production and verified demo Scraper flows."""
 
 from io import StringIO
+import json
 import os
 import smtplib
 import unittest
 from unittest.mock import MagicMock, patch
+import config
 import db
 import Scraper
 
@@ -248,6 +250,86 @@ class TestScraperRegression(unittest.TestCase):
         log_output = captured.getvalue()
         self.assertNotIn("super-secret-password", log_output)
         self.assertNotIn("Username and Password", log_output)
+
+    # Verifies GitHub repo URL fetches raw README instead of file browser.
+    @patch("Scraper.fetch_safe_html")
+    def test_fetch_postings_github_repo_resolves_raw_readme(
+        self, mock_fetch
+    ):
+        """Fetches raw README.md when a GitHub repo returns OverviewTable."""
+        embedded = {
+            "payload": {"codeViewRepoRoute": {"refInfo": {"name": "dev"}}}
+        }
+        repo_html = (
+            '<table class="OverviewTable">'
+            "<tr><th>Name</th><th>Name</th><th>Last commit message</th>"
+            "<th>Last commit date</th></tr>"
+            "<tr><td>.github</td><td>.github</td><td>ci</td><td>1d</td></tr>"
+            "</table>"
+            '<script data-target="react-app.embeddedData" '
+            f'type="application/json">{json.dumps(embedded)}</script>'
+        )
+        raw_readme = (
+            "<table><thead><tr>"
+            "<th>Company</th><th>Role</th><th>Location</th>"
+            "<th>Application</th><th>Age</th>"
+            "</tr></thead><tbody><tr>"
+            "<td>CLEAR</td><td>Engineering Intern</td><td>NYC</td>"
+            '<td><a href="https://boards.greenhouse.io/clear/1">Apply</a></td>'
+            "<td>0d</td></tr></tbody></table>"
+        )
+
+        def fetch_side_effect(target_url, headers=None, timeout=12):
+            if "raw.githubusercontent.com" in target_url:
+                return raw_readme, ""
+            return repo_html, ""
+
+        mock_fetch.side_effect = fetch_side_effect
+        url = "https://github.com/SimplifyJobs/Summer2027-Internships"
+        jobs = Scraper.fetch_postings(url, validate_url=True)
+
+        self.assertEqual(len(jobs), 1)
+        self.assertEqual(jobs[0]["company"], "CLEAR")
+        self.assertEqual(jobs[0]["title"], "Engineering Intern")
+        self.assertEqual(
+            jobs[0]["link"], "https://boards.greenhouse.io/clear/1"
+        )
+
+    # Verifies large posting batches are capped in alert email HTML.
+    @patch.dict(
+        os.environ,
+        {
+            "DEMO_MODE": "true",
+            "ALERT_EMAIL": "sender@example.com",
+            "ALERT_PASSWORD": "abcdefghijklmnop",
+        },
+        clear=False,
+    )
+    @patch("Scraper.smtplib.SMTP")
+    def test_send_email_alert_caps_rows(self, mock_smtp):
+        """Caps rendered HTML rows at MAX_EMAIL_ROWS and shows summary."""
+        smtp_inst = MagicMock()
+        mock_smtp.return_value.__enter__.return_value = smtp_inst
+
+        postings = [
+            {
+                "company": f"Company-{idx:02d}",
+                "title": "SWE Intern",
+                "location": "Remote",
+                "date_added": "Dec-27-2026",
+                "link": f"https://example.com/jobs/{idx}",
+            }
+            for idx in range(config.MAX_EMAIL_ROWS + 5)
+        ]
+
+        sent = Scraper.send_email_alert(
+            postings, recipient="verified@example.com", verified=True
+        )
+        self.assertTrue(sent)
+        raw_email = smtp_inst.sendmail.call_args[0][2]
+        self.assertIn(f"Showing first {config.MAX_EMAIL_ROWS} of 30", raw_email)
+        self.assertIn("Company-00", raw_email)
+        self.assertNotIn(f"Company-{config.MAX_EMAIL_ROWS:02d}", raw_email)
 
 
 if __name__ == "__main__":

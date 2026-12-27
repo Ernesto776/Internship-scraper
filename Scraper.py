@@ -5,12 +5,17 @@ import html
 import os
 import signal
 import smtplib
-from urllib.parse import urljoin, urlparse
-from bs4 import BeautifulSoup
-from config import REQUEST_TIMEOUT_SECONDS, is_demo_mode
-from db import get_connection, get_scraper_status, init_db, parse_posted_date
+from config import MAX_EMAIL_ROWS, REQUEST_TIMEOUT_SECONDS, is_demo_mode
+from db import get_connection, get_scraper_status, init_db
 from dotenv import load_dotenv
 from email_verifier import validate_email_address
+from job_parser import (
+    build_github_raw_candidates,
+    is_github_repo_url,
+    parse_html_table_postings,
+    parse_postings_from_document,
+    sanitize_job_link,
+)
 import requests
 from url_guard import fetch_safe_html
 
@@ -34,38 +39,31 @@ CHECK_INTERVAL_SECONDS = int(os.getenv("CHECK_INTERVAL", "900"))
 def is_scraper_enabled():
     return get_scraper_status("scraper_status", "active") == "active"
 
-# Resolves relative links and blocks non-http(s) URLs such as javascript:.
-def _sanitize_job_link(source_url, raw_href):
-    """Resolves a scraped href and restricts schemes to http/https."""
-    if not raw_href or raw_href == "#":
-        return "#"
-    resolved = urljoin(source_url, str(raw_href).strip())
-    scheme = urlparse(resolved).scheme.lower()
-    return resolved if scheme in ("http", "https") else "#"
+_sanitize_job_link = sanitize_job_link
+_parse_html_table_postings = parse_html_table_postings
 
 
-# Extracts internship rows from static HTML tables with 4+ columns.
-def _parse_html_table_postings(html_text, source_url):
-    """Parses table rows into normalized internship posting dicts."""
-    soup = BeautifulSoup(html_text, "html.parser")
-    parsed_jobs = []
+# Fetches raw text for a URL using SSRF-safe or standard HTTP requests.
+def _fetch_document_text(url, headers, validate_url):
+    """Downloads document text and returns (text, success_bool)."""
+    if validate_url:
+        html_text, err = fetch_safe_html(
+            url, headers=headers, timeout=REQUEST_TIMEOUT_SECONDS
+        )
+        if err:
+            print(f"Notice: Blocked or failed fetch for {url}: ({err}).")
+            return "", False
+        return html_text, True
 
-    for row in soup.find_all("tr"):
-        cols = row.find_all("td")
-        if len(cols) < 4:
-            continue
-        link_tag = row.find("a", href=True)
-        raw_href = link_tag["href"] if link_tag else "#"
-        parsed_jobs.append({
-            "company": cols[0].get_text(strip=True),
-            "title": cols[1].get_text(strip=True),
-            "location": cols[2].get_text(strip=True),
-            "date_added": parse_posted_date(cols[3].get_text(strip=True)),
-            "link": _sanitize_job_link(source_url, raw_href),
-            "source_url": source_url,
-        })
-
-    return parsed_jobs
+    try:
+        response = requests.get(
+            url, headers=headers, timeout=REQUEST_TIMEOUT_SECONDS
+        )
+        response.raise_for_status()
+        return response.text, True
+    except Exception as e:
+        print(f"Notice: Could not fetch {url}: ({e}).")
+        return "", False
 
 
 def fetch_postings(url, validate_url=False):
@@ -78,24 +76,21 @@ def fetch_postings(url, validate_url=False):
         "Accept-language": "en-US,en;q=0.9",
     }
 
-    if validate_url:
-        html_text, err = fetch_safe_html(
-            url, headers=headers, timeout=REQUEST_TIMEOUT_SECONDS
-        )
-        if err:
-            print(f"Notice: Blocked or failed fetch for {url}: ({err}).")
-            return []
-        return _parse_html_table_postings(html_text, url)
-
-    try:
-        response = requests.get(
-            url, headers=headers, timeout=REQUEST_TIMEOUT_SECONDS
-        )
-        response.raise_for_status()
-        return _parse_html_table_postings(response.text, url)
-    except Exception as e:
-        print(f"Notice: Could not fetch {url}: ({e}).")
+    doc_text, ok = _fetch_document_text(url, headers, validate_url)
+    if not ok:
         return []
+
+    if not is_github_repo_url(url):
+        return parse_postings_from_document(doc_text, url)
+
+    for raw_url in build_github_raw_candidates(url, doc_text):
+        raw_text, raw_ok = _fetch_document_text(raw_url, headers, validate_url)
+        if not raw_ok:
+            continue
+        jobs = parse_postings_from_document(raw_text, url)
+        if jobs:
+            return jobs
+    return []
 
 
 # Resolves active SMTP sender credentials from module config or environment.
@@ -271,9 +266,17 @@ def send_email_alert_with_status(new_postings, recipient=None, verified=False):
         target_recipient = recipient if recipient else RECEIVER_EMAIL
 
     subject = f"{len(new_postings)} New Internship Postings Detected!"
-    html_rows = "".join(_format_alert_row(job) for job in new_postings)
+    shown = new_postings[:MAX_EMAIL_ROWS]
+    html_rows = "".join(_format_alert_row(job) for job in shown)
+    truncation_note = ""
+    if len(new_postings) > MAX_EMAIL_ROWS:
+        truncation_note = (
+            f"<p>Showing first {MAX_EMAIL_ROWS} of {len(new_postings)} "
+            "detected postings. Open the dashboard to view all roles.</p>"
+        )
     html_content = (
         "<h2>New Internship Postings Added:</h2>"
+        f"{truncation_note}"
         '<table border="1" cellpadding="8" cellspacing="0" '
         'style="border-collapse: collapse;">'
         '<tr style="background-color: #f2f2f2;">'

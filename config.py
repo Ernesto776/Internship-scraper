@@ -21,6 +21,7 @@ VERIFY_MAX_SENDS_PER_WINDOW = int(
 )
 VERIFY_MAX_ATTEMPTS = int(os.getenv("VERIFY_MAX_ATTEMPTS", "5"))
 ALERT_COOLDOWN_SECONDS = int(os.getenv("ALERT_COOLDOWN_SECONDS", "30"))
+MAX_EMAIL_ROWS = int(os.getenv("MAX_EMAIL_ROWS", "25"))
 
 _FALLBACK_SECRET = secrets.token_hex(32)
 
