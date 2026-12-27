@@ -10,6 +10,7 @@ from config import (
     DEMO_BANNER_VERIFIED,
     PRESET_DEMO_URLS,
     is_demo_mode,
+    sync_streamlit_secrets,
 )
 from db import get_connection, get_scraper_status, init_db, set_scraper_status
 from demo_service import (
@@ -26,6 +27,18 @@ from email_verifier import verify_magic_token, verify_otp_code
 from Scraper import process_and_notify
 
 st.set_page_config(page_title="Internship Tracker & Analytics", layout="wide")
+
+
+# Safely syncs allowlisted Streamlit secrets into env vars on startup.
+def _load_streamlit_secrets():
+    """Loads st.secrets lazily without failing when absent locally."""
+    try:
+        sync_streamlit_secrets(st.secrets)
+    except Exception:
+        return
+
+
+_load_streamlit_secrets()
 
 # Paste inline <svg>...</svg> markup into any slot below to display custom
 # icons once ready.

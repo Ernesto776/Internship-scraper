@@ -14,7 +14,11 @@ from email_verifier import (
     issue_verification_challenge,
     record_send_timestamp,
 )
-from Scraper import fetch_postings, send_email_alert, send_verification_email
+from Scraper import (
+    fetch_postings,
+    send_email_alert_with_status,
+    send_verification_email_with_status,
+)
 from url_guard import validate_public_url
 
 POSTING_COLUMNS = [
@@ -26,6 +30,34 @@ POSTING_COLUMNS = [
     "source_url",
     "scraped_at",
 ]
+
+SMTP_ERROR_MESSAGES = {
+    "missing_config": (
+        "Email service is not configured. Check ALERT_EMAIL and "
+        "ALERT_PASSWORD in Secrets or .env."
+    ),
+    "invalid_sender": "Configured sender email address is invalid.",
+    "auth_failed": (
+        "SMTP authentication failed. Confirm ALERT_EMAIL and a valid "
+        "16-character Gmail App Password."
+    ),
+    "connection_failed": "Could not connect to the SMTP server.",
+    "smtp_error": "Email server rejected the delivery request.",
+    "invalid_recipient": "Please enter a valid recipient email address.",
+}
+
+
+# Normalizes bool or (bool, reason) return values from email senders.
+def _unpack_send_result(result, fallback_message):
+    """Returns (sent_ok, safe_error_message) from a sender call."""
+    if isinstance(result, tuple):
+        sent, reason = result
+        if sent:
+            return True, ""
+        return False, SMTP_ERROR_MESSAGES.get(reason, fallback_message)
+    if result:
+        return True, ""
+    return False, fallback_message
 
 
 # Loads initial postings read-only from DB when configured, else empty.
@@ -176,7 +208,7 @@ def filter_postings_df(df, query="", source_filter="All Sites"):
 
 # Issues a verification challenge and emails both 6-digit code and link.
 def request_email_verification(
-    email, send_fn=send_verification_email, base_url=None
+    email, send_fn=send_verification_email_with_status, base_url=None
 ):
     """Validates rate limits, sends verification email, returns challenge."""
     allowed, _wait, limit_msg = check_send_limit(email)
@@ -193,11 +225,13 @@ def request_email_verification(
     except ValueError as exc:
         return False, None, str(exc)
 
-    sent = send_fn(challenge["email"], code, verify_url=verify_url)
+    result = send_fn(challenge["email"], code, verify_url=verify_url)
+    sent, err_msg = _unpack_send_result(
+        result,
+        "Failed to send verification email. Check SMTP configuration.",
+    )
     if not sent:
-        return False, None, (
-            "Failed to send verification email. Check SMTP configuration."
-        )
+        return False, None, err_msg
 
     record_send_timestamp(challenge["email"])
     return True, challenge, (
@@ -208,7 +242,10 @@ def request_email_verification(
 
 # Sends internship alerts to a verified session email with cooldown checks.
 def send_verified_demo_alert(
-    postings, verified_email, last_alert_ts=0.0, alert_fn=send_email_alert
+    postings,
+    verified_email,
+    last_alert_ts=0.0,
+    alert_fn=send_email_alert_with_status,
 ):
     """Sends alert email for postings to a verified address if allowed."""
     if not verified_email:
@@ -224,9 +261,10 @@ def send_verified_demo_alert(
             f"Please wait {remaining}s before sending another alert email."
         )
 
-    sent = alert_fn(postings, recipient=verified_email, verified=True)
+    result = alert_fn(postings, recipient=verified_email, verified=True)
+    sent, err_msg = _unpack_send_result(result, "Could not send alert email.")
     if not sent:
-        return False, last_alert_ts, "Could not send alert email."
+        return False, last_alert_ts, err_msg
 
     return True, time.time(), (
         f"Sent {len(postings)} posting(s) to {verified_email}!"

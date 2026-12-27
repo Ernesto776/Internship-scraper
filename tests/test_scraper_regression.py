@@ -1,6 +1,8 @@
 """Regression tests protecting production and verified demo Scraper flows."""
 
+from io import StringIO
 import os
+import smtplib
 import unittest
 from unittest.mock import MagicMock, patch
 import db
@@ -181,6 +183,71 @@ class TestScraperRegression(unittest.TestCase):
         self.assertFalse(db.has_database_config())
         with self.assertRaises(ValueError):
             db.get_connection()
+
+    # Verifies whitespace is stripped from Gmail App Passwords and email.
+    @patch.dict(
+        os.environ,
+        {
+            "ALERT_EMAIL": "  sender@example.com ",
+            "ALERT_PASSWORD": "abcd efgh ijkl mnop\n",
+        },
+        clear=False,
+    )
+    def test_resolve_smtp_credentials_strips_whitespace(self):
+        """Strips spaces/newlines from app password and trims email."""
+        sender, password = Scraper._resolve_smtp_credentials()
+        self.assertEqual(sender, "sender@example.com")
+        self.assertEqual(password, "abcdefghijklmnop")
+
+    # Verifies invalid sender configuration is rejected before SMTP connect.
+    @patch.dict(
+        os.environ,
+        {
+            "ALERT_EMAIL": "bad\r\n@example.com",
+            "ALERT_PASSWORD": "abcdefghijklmnop",
+        },
+        clear=False,
+    )
+    @patch("Scraper.smtplib.SMTP")
+    def test_invalid_sender_email_rejected(self, mock_smtp):
+        """Blocks invalid sender email before opening an SMTP socket."""
+        sent, reason = Scraper.send_verification_email_with_status(
+            "user@example.com", "123456"
+        )
+        self.assertFalse(sent)
+        self.assertEqual(reason, "invalid_sender")
+        mock_smtp.assert_not_called()
+
+    # Verifies auth errors return safe code without leaking secrets to logs.
+    @patch.dict(
+        os.environ,
+        {
+            "ALERT_EMAIL": "sender@example.com",
+            "ALERT_PASSWORD": "super-secret-password",
+        },
+        clear=False,
+    )
+    @patch("Scraper.smtplib.SMTP")
+    def test_smtp_auth_failure_does_not_leak_secrets(self, mock_smtp):
+        """Returns auth_failed and omits secrets from printed log output."""
+        smtp_inst = MagicMock()
+        smtp_inst.login.side_effect = smtplib.SMTPAuthenticationError(
+            535, b"5.7.8 Username and Password not accepted"
+        )
+        mock_smtp.return_value.__enter__.return_value = smtp_inst
+
+        captured = StringIO()
+        with patch("sys.stdout", captured):
+            sent, reason = Scraper.send_verification_email_with_status(
+                "user@example.com", "123456"
+            )
+
+        self.assertFalse(sent)
+        self.assertEqual(reason, "auth_failed")
+        self.assertIn("timeout", mock_smtp.call_args.kwargs)
+        log_output = captured.getvalue()
+        self.assertNotIn("super-secret-password", log_output)
+        self.assertNotIn("Username and Password", log_output)
 
 
 if __name__ == "__main__":

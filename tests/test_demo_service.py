@@ -168,6 +168,23 @@ class TestDemoService(unittest.TestCase):
         self.assertFalse(ok_second)
         self.assertIn("wait", msg_second.lower())
 
+    # Verifies safe user messages are mapped for SMTP error reason codes.
+    def test_request_email_verification_error_mapping(self):
+        """Maps auth_failed and missing_config into safe UI messages."""
+        ok_auth, _, msg_auth = demo_service.request_email_verification(
+            "a@example.com",
+            send_fn=lambda *_args, **_kw: (False, "auth_failed"),
+        )
+        self.assertFalse(ok_auth)
+        self.assertIn("app password", msg_auth.lower())
+
+        ok_cfg, _, msg_cfg = demo_service.request_email_verification(
+            "b@example.com",
+            send_fn=lambda *_args, **_kw: (False, "missing_config"),
+        )
+        self.assertFalse(ok_cfg)
+        self.assertIn("not configured", msg_cfg.lower())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -26,6 +26,9 @@ SENDER_EMAIL = os.getenv("ALERT_EMAIL", "your_email@gmail.com")
 SENDER_PASSWORD = os.getenv("ALERT_PASSWORD", "your_app_password")
 RECEIVER_EMAIL = os.getenv("ALERT_RECEIVER", "your_email@gmail.com")
 
+_INITIAL_SENDER_EMAIL = SENDER_EMAIL
+_INITIAL_SENDER_PASSWORD = SENDER_PASSWORD
+
 CHECK_INTERVAL_SECONDS = int(os.getenv("CHECK_INTERVAL", "900"))
 
 def is_scraper_enabled():
@@ -97,29 +100,31 @@ def fetch_postings(url, validate_url=False):
 
 # Resolves active SMTP sender credentials from module config or environment.
 def _resolve_smtp_credentials():
-    """Returns (sender_email, sender_password) for Gmail SMTP login."""
-    default_email = "your_email@gmail.com"
-    default_pass = "your_app_password"
-    sender = (
+    """Returns stripped (sender_email, sender_password) for SMTP login."""
+    raw_sender = (
         SENDER_EMAIL
-        if SENDER_EMAIL != default_email
-        else os.getenv("ALERT_EMAIL", default_email)
+        if SENDER_EMAIL != _INITIAL_SENDER_EMAIL
+        else os.getenv("ALERT_EMAIL", SENDER_EMAIL)
     )
-    password = (
+    raw_password = (
         SENDER_PASSWORD
-        if SENDER_PASSWORD != default_pass
-        else os.getenv("ALERT_PASSWORD", default_pass)
+        if SENDER_PASSWORD != _INITIAL_SENDER_PASSWORD
+        else os.getenv("ALERT_PASSWORD", SENDER_PASSWORD)
     )
-    return sender, password
+    clean_sender = str(raw_sender or "").strip()
+    clean_password = "".join(str(raw_password or "").split())
+    return clean_sender, clean_password
 
 
-# Sends a MIME HTML/text email through Gmail SMTP with validation.
-def _send_smtp_message(recipient, subject, html_content, plain_text=""):
-    """Delivers an email via SMTP and returns True on success."""
+# Sends a MIME HTML/text email and returns (sent, reason_code).
+def _send_smtp_message_with_status(
+    recipient, subject, html_content, plain_text=""
+):
+    """Delivers an email via SMTP and returns (sent, safe_reason_code)."""
     is_valid, clean_recipient, err = validate_email_address(recipient)
     if not is_valid:
         print(f"Blocked invalid email recipient: {err}")
-        return False
+        return False, "invalid_recipient"
 
     sender_email, sender_password = _resolve_smtp_credentials()
     if (
@@ -129,31 +134,53 @@ def _send_smtp_message(recipient, subject, html_content, plain_text=""):
         or sender_password == "your_app_password"
     ):
         print("SMTP credentials are not configured.")
-        return False
+        return False, "missing_config"
+
+    sender_ok, clean_sender, _ = validate_email_address(sender_email)
+    if not sender_ok:
+        print("Configured SMTP sender email is invalid.")
+        return False, "invalid_sender"
 
     msg = MIMEMultipart("alternative")
     msg["Subject"] = subject
-    msg["From"] = sender_email
+    msg["From"] = clean_sender
     msg["To"] = clean_recipient
     if plain_text:
         msg.attach(MIMEText(plain_text, "plain"))
     msg.attach(MIMEText(html_content, "html"))
 
     try:
-        with smtplib.SMTP("smtp.gmail.com", 587) as server:
+        with smtplib.SMTP(
+            "smtp.gmail.com", 587, timeout=REQUEST_TIMEOUT_SECONDS
+        ) as server:
             server.starttls()
-            server.login(sender_email, sender_password)
-            server.sendmail(sender_email, clean_recipient, msg.as_string())
+            server.login(clean_sender, sender_password)
+            server.sendmail(clean_sender, clean_recipient, msg.as_string())
         print(f"Email successfully sent to {clean_recipient}")
-        return True
-    except Exception as e:
-        print(f"Failed to send email: {e}")
-        return False
+        return True, ""
+    except smtplib.SMTPAuthenticationError:
+        print("SMTP authentication failed. Verify sender app password.")
+        return False, "auth_failed"
+    except smtplib.SMTPException as exc:
+        print(f"SMTP error occurred ({type(exc).__name__}).")
+        return False, "smtp_error"
+    except OSError as exc:
+        print(f"SMTP connection error ({type(exc).__name__}).")
+        return False, "connection_failed"
 
 
-# Sends a verification email containing both a 6-digit OTP and optional link.
-def send_verification_email(recipient, code, verify_url=""):
-    """Sends an ownership verification email with code and link."""
+# Sends a MIME HTML/text email through Gmail SMTP with validation.
+def _send_smtp_message(recipient, subject, html_content, plain_text=""):
+    """Delivers an email via SMTP and returns True on success."""
+    sent, _ = _send_smtp_message_with_status(
+        recipient, subject, html_content, plain_text=plain_text
+    )
+    return sent
+
+
+# Builds verification email content and returns (sent, reason_code).
+def send_verification_email_with_status(recipient, code, verify_url=""):
+    """Sends ownership verification email and returns (sent, reason_code)."""
     safe_code = html.escape(str(code))
     link_block = ""
     plain_link = ""
@@ -187,12 +214,21 @@ def send_verification_email(recipient, code, verify_url=""):
         f"{plain_link}\n"
         "Expires in 10 minutes."
     )
-    return _send_smtp_message(
+    return _send_smtp_message_with_status(
         recipient,
         "Your Internship Tracker Verification Code",
         html_content,
         plain_text=plain_text,
     )
+
+
+# Sends a verification email containing both a 6-digit OTP and optional link.
+def send_verification_email(recipient, code, verify_url=""):
+    """Sends an ownership verification email with code and link."""
+    sent, _ = send_verification_email_with_status(
+        recipient, code, verify_url=verify_url
+    )
+    return sent
 
 
 # Formats a single escaped HTML table row for an internship alert email.
@@ -220,15 +256,16 @@ def _format_alert_row(job):
     )
 
 
-def send_email_alert(new_postings, recipient=None, verified=False):
-    """Sends an HTML formatted email summary of newly added job postings."""
+# Sends job alert email and returns (sent, reason_code).
+def send_email_alert_with_status(new_postings, recipient=None, verified=False):
+    """Sends HTML job alert summary and returns (sent, safe_reason_code)."""
     if not new_postings:
-        return False
+        return False, "no_postings"
 
     if is_demo_mode():
         if not verified or not recipient:
             print("Demo mode: email alerts require verified ownership.")
-            return False
+            return False, "unverified"
         target_recipient = recipient
     else:
         target_recipient = recipient if recipient else RECEIVER_EMAIL
@@ -244,7 +281,17 @@ def send_email_alert(new_postings, recipient=None, verified=False):
         "<th>Date Added</th><th>Action</th></tr>"
         f"{html_rows}</table>"
     )
-    return _send_smtp_message(target_recipient, subject, html_content)
+    return _send_smtp_message_with_status(
+        target_recipient, subject, html_content
+    )
+
+
+def send_email_alert(new_postings, recipient=None, verified=False):
+    """Sends an HTML formatted email summary of newly added job postings."""
+    sent, _ = send_email_alert_with_status(
+        new_postings, recipient=recipient, verified=verified
+    )
+    return sent
 
 def process_and_notify():
     if is_demo_mode():
@@ -319,7 +366,7 @@ def process_and_notify():
         )
         send_email_alert(new_postings, recipient=receiver_email)
     else:
-        print("ℹNo new postings found. Everything is up to date.")
+        print("No new postings found. Everything is up to date.")
 
 if __name__ == "__main__":
     init_db()

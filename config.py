@@ -24,6 +24,15 @@ ALERT_COOLDOWN_SECONDS = int(os.getenv("ALERT_COOLDOWN_SECONDS", "30"))
 
 _FALLBACK_SECRET = secrets.token_hex(32)
 
+ALLOWED_STREAMLIT_SECRETS = (
+    "DEMO_MODE",
+    "ALERT_EMAIL",
+    "ALERT_PASSWORD",
+    "APP_BASE_URL",
+    "VERIFICATION_SECRET",
+    "DATABASE_URL",
+)
+
 DEMO_BANNER_UNVERIFIED = (
     "Public Demo Mode: You can search and scrape compatible sites below "
     "to view tables and graphs immediately. To prevent spam abuse, email "
@@ -71,3 +80,33 @@ def get_verification_secret():
     """Returns VERIFICATION_SECRET or a process-local fallback secret."""
     configured = os.getenv("VERIFICATION_SECRET", "").strip()
     return configured if configured else _FALLBACK_SECRET
+
+
+# Extracts one scalar secret value without leaking errors or complex objects.
+def _read_scalar_secret(secrets_mapping, key):
+    """Safely reads and normalizes a scalar value from Streamlit secrets."""
+    try:
+        if key not in secrets_mapping:
+            return ""
+        value = secrets_mapping[key]
+    except Exception:
+        return ""
+
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (str, int, float)):
+        return str(value).strip()
+    return ""
+
+
+# Copies allowlisted Streamlit secrets into unset os.environ keys safely.
+def sync_streamlit_secrets(secrets_mapping):
+    """Populates unset allowlisted env vars from Streamlit secrets."""
+    if not secrets_mapping:
+        return
+    for key in ALLOWED_STREAMLIT_SECRETS:
+        if os.getenv(key, "").strip():
+            continue
+        secret_str = _read_scalar_secret(secrets_mapping, key)
+        if secret_str:
+            os.environ[key] = secret_str
