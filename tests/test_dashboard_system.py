@@ -16,7 +16,7 @@ DEMO_HTML = """
 <table>
     <tr>
         <td>Orbit Labs</td>
-        <td>Security Intern</td>
+        <td>Security Intern ($50/hr)</td>
         <td>Remote</td>
         <td>today</td>
         <td><a href="https://orbit.example/apply">Apply</a></td>
@@ -69,8 +69,11 @@ class TestDashboardSystem(unittest.TestCase):
         at.sidebar.text_area[0].set_value("https://orbit.example/board")
         at.sidebar.button[1].click().run()
         self.assertEqual(int(at.metric[0].value), 2)
+        rendered_df = at.dataframe[0].value
+        self.assertIn("salary", rendered_df.columns)
+        self.assertEqual(list(rendered_df["salary"]), ["$50/hr", "Not Listed"])
 
-        at.text_input[0].set_value("Orbit Labs").run()
+        at.text_input[0].set_value("$50/hr").run()
         self.assertEqual(len(at.exception), 0)
         self.assertEqual(int(at.metric[0].value), 1)
 

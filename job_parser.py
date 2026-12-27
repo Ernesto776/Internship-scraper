@@ -21,6 +21,15 @@ _HEADER_ALIASES = {
     "company": ("company", "organization", "employer", "firm", "name"),
     "title": ("role", "title", "position", "job", "internship", "opening"),
     "location": ("location", "locations", "city", "office", "place"),
+    "salary": (
+        "salary",
+        "compensation",
+        "pay",
+        "stipend",
+        "wage",
+        "rate",
+        "hourly",
+    ),
     "date_added": (
         "age",
         "date",
@@ -32,6 +41,14 @@ _HEADER_ALIASES = {
     "link": ("application", "apply", "link", "url"),
 }
 _MD_LINK_RE = re.compile(r"\[([^\]]*)\]\((https?://[^)\s]+)\)")
+_SALARY_RE = re.compile(
+    r"\$\s?\d[\d,]*(?:\.\d+)?\s*(?:[kK])?"
+    r"(?:\s*(?:-|to|\u2013|\u2014)\s*\$?\s?\d[\d,]*(?:\.\d+)?\s*(?:[kK])?)?"
+    r"(?:\s*(?:/|\bper\s+)(?:hr|hour|h|mo|month|yr|year|wk|week)\b)"
+    r"|\$\s?\d[\d,]*(?:\.\d+)?\s*[kK]"
+    r"(?:\s*(?:-|to|\u2013|\u2014)\s*\$?\s?\d[\d,]*(?:\.\d+)?\s*[kK])?",
+    re.IGNORECASE,
+)
 
 
 # Resolves relative links and blocks non-http(s) URLs such as javascript:.
@@ -187,6 +204,30 @@ def _extract_row_link(row, cols, col_map, source_url):
     return sanitize_job_link(source_url, raw_href)
 
 
+# Extracts salary text from raw text using compensation patterns.
+def extract_salary_text(raw_text):
+    """Returns matched compensation string (e.g. '$50/hr') or empty string."""
+    if not raw_text:
+        return ""
+    match = _SALARY_RE.search(str(raw_text))
+    if not match:
+        return ""
+    return " ".join(match.group(0).split())
+
+
+# Resolves salary from a mapped salary column or scans row text dynamically.
+def _extract_row_salary(cell_texts, col_map):
+    """Returns column salary text when present, else extracts inline pay."""
+    salary_idx = col_map.get("salary")
+    if salary_idx is not None and salary_idx < len(cell_texts):
+        return " ".join(cell_texts[salary_idx].split())
+    for text in cell_texts:
+        found = extract_salary_text(text)
+        if found:
+            return found
+    return ""
+
+
 # Resolves continuation arrows using the most recent company name.
 def _resolve_company_name(raw_company, last_company):
     """Carries forward last_company when a row uses a continuation arrow."""
@@ -222,6 +263,7 @@ def _parse_single_html_table(table, source_url):
         if not company:
             continue
         last_company = company
+        cell_texts = [col.get_text(" ", strip=True) for col in cols]
         loc_idx = col_map.get("location")
         date_idx = col_map.get("date_added")
         location = (
@@ -230,13 +272,14 @@ def _parse_single_html_table(table, source_url):
             else ""
         )
         raw_date = (
-            cols[date_idx].get_text(" ", strip=True)
-            if date_idx is not None and date_idx < len(cols)
+            cell_texts[date_idx]
+            if date_idx is not None and date_idx < len(cell_texts)
             else ""
         )
         parsed_jobs.append({
             "company": company,
-            "title": cols[col_map["title"]].get_text(" ", strip=True),
+            "title": cell_texts[col_map["title"]],
+            "salary": _extract_row_salary(cell_texts, col_map),
             "location": location,
             "date_added": parse_posted_date(raw_date),
             "link": _extract_row_link(row, cols, col_map, source_url),
@@ -307,21 +350,23 @@ def _parse_md_data_row(cells, col_map, last_company, source_url):
     )
     if not company:
         return None, last_company
+    cleaned_cells = [_clean_md_text(cell) for cell in cells]
     loc_idx = col_map.get("location")
     date_idx = col_map.get("date_added")
     location = (
-        _clean_md_text(cells[loc_idx])
-        if loc_idx is not None and loc_idx < len(cells)
+        cleaned_cells[loc_idx]
+        if loc_idx is not None and loc_idx < len(cleaned_cells)
         else ""
     )
     raw_date = (
-        _clean_md_text(cells[date_idx])
-        if date_idx is not None and date_idx < len(cells)
+        cleaned_cells[date_idx]
+        if date_idx is not None and date_idx < len(cleaned_cells)
         else ""
     )
     job = {
         "company": company,
-        "title": _clean_md_text(cells[col_map["title"]]),
+        "title": cleaned_cells[col_map["title"]],
+        "salary": _extract_row_salary(cleaned_cells, col_map),
         "location": location,
         "date_added": parse_posted_date(raw_date),
         "link": _extract_md_link(cells, col_map, source_url),

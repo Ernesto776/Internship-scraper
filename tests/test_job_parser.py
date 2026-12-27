@@ -6,65 +6,65 @@ import job_parser
 
 GITHUB_OVERVIEW_HTML = """
 <table class="Box__0K17vj OverviewTable__rPbUfl">
-  <thead>
-    <tr>
-      <th>Name</th>
-      <th>Name</th>
-      <th>Last commit message</th>
-      <th>Last commit date</th>
-    </tr>
-  </thead>
-  <tbody>
-    <tr>
-      <td>.github</td>
-      <td>.github</td>
-      <td>Update workflow</td>
-      <td>2 days ago</td>
-    </tr>
-    <tr>
-      <td>README.md</td>
-      <td>README.md</td>
-      <td>Update roles</td>
-      <td>1 hour ago</td>
-    </tr>
-  </tbody>
+    <thead>
+        <tr>
+            <th>Name</th>
+            <th>Name</th>
+            <th>Last commit message</th>
+            <th>Last commit date</th>
+        </tr>
+    </thead>
+    <tbody>
+        <tr>
+            <td>.github</td>
+            <td>.github</td>
+            <td>Update workflow</td>
+            <td>2 days ago</td>
+        </tr>
+        <tr>
+            <td>README.md</td>
+            <td>README.md</td>
+            <td>Update roles</td>
+            <td>1 hour ago</td>
+        </tr>
+    </tbody>
 </table>
 """
 
 SIMPLIFY_HTML = """
 <table>
-  <thead>
-    <tr>
-      <th>Company</th>
-      <th>Role</th>
-      <th>Location</th>
-      <th>Application</th>
-      <th>Age</th>
-    </tr>
-  </thead>
-  <tbody>
-    <tr>
-      <td>
-        <strong><a href="https://simplify.jobs/c/CLEAR">CLEAR</a></strong>
-      </td>
-      <td>Engineering Intern</td>
-      <td>NYC</td>
-      <td><a href="https://boards.greenhouse.io/clear/1">Apply</a></td>
-      <td>0d</td>
-    </tr>
-    <tr>
-      <td>\u21b3</td>
-      <td>Platform Intern</td>
-      <td>
-        <details>
-          <summary>2 locations</summary>
-          Austin, TX<br>Seattle, WA
-        </details>
-      </td>
-      <td><a href="https://boards.greenhouse.io/clear/2">Apply</a></td>
-      <td>1d</td>
-    </tr>
-  </tbody>
+    <thead>
+        <tr>
+            <th>Company</th>
+            <th>Role</th>
+            <th>Location</th>
+            <th>Application</th>
+            <th>Age</th>
+        </tr>
+    </thead>
+    <tbody>
+        <tr>
+            <td>
+                <strong><a href="https://simplify.jobs/c/CLEAR">CLEAR</a></strong>
+            </td>
+            <td>Engineering Intern</td>
+            <td>NYC</td>
+            <td><a href="https://boards.greenhouse.io/clear/1">Apply</a></td>
+            <td>0d</td>
+        </tr>
+        <tr>
+            <td>\u21b3</td>
+            <td>Platform Intern</td>
+            <td>
+                <details>
+                <summary>2 locations</summary>
+                Austin, TX<br>Seattle, WA
+                </details>
+            </td>
+            <td><a href="https://boards.greenhouse.io/clear/2">Apply</a></td>
+            <td>1d</td>
+        </tr>
+    </tbody>
 </table>
 """
 
@@ -169,6 +169,50 @@ class TestJobParser(unittest.TestCase):
             job_parser.build_github_raw_candidates(blob_url),
             ["https://raw.githubusercontent.com/org/repo/main/lists/summer.md"],
         )
+
+    # Verifies dedicated salary columns and inline compensation extraction.
+    def test_parses_dedicated_and_inline_salary(self):
+        """Extracts salary from headered Pay col or inline '$XX/hr' text."""
+        html_with_col = (
+            "<table><tr>"
+            "<th>Company</th><th>Role</th><th>Compensation</th>"
+            "<th>Location</th><th>Age</th>"
+            "</tr><tr>"
+            "<td>Apex</td><td>SWE Intern</td><td>$55/hr</td>"
+            "<td>NYC</td><td>1d</td>"
+            "</tr></table>"
+        )
+        jobs_col = job_parser.parse_postings_from_document(
+            html_with_col, "https://example.com/jobs"
+        )
+        self.assertEqual(jobs_col[0]["salary"], "$55/hr")
+
+        html_inline = (
+            "<table><tr>"
+            "<th>Company</th><th>Role</th><th>Location</th><th>Age</th>"
+            "</tr><tr>"
+            "<td>Nova</td><td>SWE Intern ($45 - $60/hr)</td>"
+            "<td>Remote</td><td>today</td>"
+            "</tr><tr>"
+            "<td>Series 100</td><td>ML Intern</td>"
+            "<td>Austin, TX</td><td>today</td>"
+            "</tr></table>"
+        )
+        jobs_inline = job_parser.parse_postings_from_document(
+            html_inline, "https://example.com/jobs"
+        )
+        self.assertEqual(jobs_inline[0]["salary"], "$45 - $60/hr")
+        self.assertEqual(jobs_inline[1]["salary"], "")
+
+        md_salary = (
+            "| Company | Role | Location | Salary | Age |\n"
+            "| --- | --- | --- | --- | --- |\n"
+            "| Orion | Quant Intern | Chicago | $120k | 2d |\n"
+        )
+        jobs_md = job_parser.parse_postings_from_document(
+            md_salary, "https://example.com/md"
+        )
+        self.assertEqual(jobs_md[0]["salary"], "$120k")
 
 
 if __name__ == "__main__":

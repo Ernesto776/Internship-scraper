@@ -229,10 +229,11 @@ def send_verification_email(recipient, code, verify_url=""):
 # Formats a single escaped HTML table row for an internship alert email.
 def _format_alert_row(job):
     """Builds an HTML-escaped table row for one posting."""
-    company = html.escape(str(job.get("company", "")))
-    title = html.escape(str(job.get("title", "")))
-    location = html.escape(str(job.get("location", "")))
-    date_added = html.escape(str(job.get("date_added", "")))
+    company = html.escape(str(job.get("company", "Not Listed")))
+    title = html.escape(str(job.get("title", "N/A")))
+    salary = html.escape(str(job.get("salary") or "Not Listed"))
+    location = html.escape(str(job.get("location", "N/A")))
+    date_added = html.escape(str(job.get("date_added", "Not Found")))
     safe_link = html.escape(
         _sanitize_job_link("https://", job.get("link", "#")), quote=True
     )
@@ -240,6 +241,7 @@ def _format_alert_row(job):
         "<tr>"
         f"<td><b>{company}</b></td>"
         f"<td>{title}</td>"
+        f"<td>{salary}</td>"
         f"<td>{location}</td>"
         f"<td>{date_added}</td>"
         '<td style="text-align: center;">'
@@ -280,8 +282,8 @@ def send_email_alert_with_status(new_postings, recipient=None, verified=False):
         '<table border="1" cellpadding="8" cellspacing="0" '
         'style="border-collapse: collapse;">'
         '<tr style="background-color: #f2f2f2;">'
-        "<th>Company</th><th>Role Title</th><th>Location</th>"
-        "<th>Date Added</th><th>Action</th></tr>"
+        "<th>Company</th><th>Role Title</th><th>Salary</th>"
+        "<th>Location</th><th>Date Added</th><th>Action</th></tr>"
         f"{html_rows}</table>"
     )
     return _send_smtp_message_with_status(
@@ -344,12 +346,16 @@ def process_and_notify():
         if cursor.fetchone() is None:
             cursor.execute(
                 """
-                        INSERT INTO job_postings (company, title, location, date_added, link, source_url)
-                        VALUES (%s, %s, %s, %s, %s, %s);
-                    """,
+                    INSERT INTO job_postings (
+                        company, title, salary, location,
+                        date_added, link, source_url
+                    )
+                    VALUES (%s, %s, %s, %s, %s, %s, %s);
+                """,
                 (
                     job["company"],
                     job["title"],
+                    job.get("salary", ""),
                     job["location"],
                     job["date_added"],
                     job["link"],

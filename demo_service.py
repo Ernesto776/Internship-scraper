@@ -24,6 +24,7 @@ from url_guard import validate_public_url
 POSTING_COLUMNS = [
     "company",
     "title",
+    "salary",
     "location",
     "date_added",
     "link",
@@ -196,7 +197,7 @@ def filter_postings_df(df, query="", source_filter="All Sites"):
     if not cleaned_query:
         return filtered
 
-    search_cols = ["company", "title", "location", "source_url"]
+    search_cols = ["company", "title", "salary", "location", "source_url"]
     mask = pd.Series(False, index=filtered.index)
     for col in search_cols:
         if col in filtered.columns:

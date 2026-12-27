@@ -69,6 +69,7 @@ class TestDemoService(unittest.TestCase):
             {
                 "company": "Alpha",
                 "title": "SWE Intern",
+                "salary": "$55/hr",
                 "location": "Remote",
                 "date_added": "Aug-10-2026",
                 "link": "https://a.example/1",
@@ -78,6 +79,7 @@ class TestDemoService(unittest.TestCase):
             {
                 "company": "Beta",
                 "title": "Data Intern",
+                "salary": "",
                 "location": "Austin, TX",
                 "date_added": "Aug-10-2026",
                 "link": "https://b.example/2",
@@ -86,6 +88,7 @@ class TestDemoService(unittest.TestCase):
             },
         ]
         df = demo_service.postings_to_dataframe(rows)
+        self.assertIn("salary", df.columns)
         self.assertEqual(
             demo_service.get_source_options(df),
             ["All Sites", "https://site-a.com", "https://site-b.com"],
@@ -94,6 +97,10 @@ class TestDemoService(unittest.TestCase):
         by_query = demo_service.filter_postings_df(df, query="austin")
         self.assertEqual(len(by_query), 1)
         self.assertEqual(by_query.iloc[0]["company"], "Beta")
+
+        by_salary = demo_service.filter_postings_df(df, query="$55/hr")
+        self.assertEqual(len(by_salary), 1)
+        self.assertEqual(by_salary.iloc[0]["company"], "Alpha")
 
         by_site = demo_service.filter_postings_df(
             df, source_filter="https://site-a.com"

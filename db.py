@@ -32,6 +32,7 @@ def init_db():
             id SERIAL PRIMARY KEY,
             company TEXT,
             title TEXT,
+            salary TEXT,
             location TEXT,
             date_added TEXT,
             link TEXT,
@@ -39,6 +40,9 @@ def init_db():
             scraped_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             );
         """)
+    cursor.execute(
+        "ALTER TABLE job_postings ADD COLUMN IF NOT EXISTS salary TEXT;"
+    )
 
     # Stores Key-Value
     cursor.execute("""
@@ -118,7 +122,7 @@ def fetch_postings_readonly():
         conn = get_connection()
         cursor = conn.cursor(cursor_factory=RealDictCursor)
         cursor.execute(
-            "SELECT company, title, location, date_added, link, "
+            "SELECT company, title, salary, location, date_added, link, "
             "source_url, scraped_at FROM job_postings;"
         )
         rows = [dict(row) for row in cursor.fetchall()]

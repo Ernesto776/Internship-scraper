@@ -391,6 +391,7 @@ def load_data():
                 "company",
                 "title",
                 "location",
+                "salary",
                 "date_added",
                 "link",
                 "source_url",
@@ -406,7 +407,9 @@ def _render_search_controls(df):
     with col_search:
         query = st.text_input(
             "Search postings",
-            placeholder="Filter by company, role, location, or site...",
+            placeholder=(
+                "Filter by company, role, salary, location, or site..."
+            ),
         )
     with col_site:
         source_choice = st.selectbox(
@@ -439,14 +442,27 @@ def _render_table_and_charts(df, show_source=False):
         return
 
     st.subheader("Recent Internship Postings")
-    display_cols = ["company", "title", "location", "date_added", "link"]
+    display_cols = [
+        "company",
+        "title",
+        "salary",
+        "location",
+        "date_added",
+        "link",
+    ]
     if show_source:
         display_cols.append("source_url")
     available_cols = [c for c in display_cols if c in df.columns]
+    table_df = df[available_cols].copy()
+    if "salary" in table_df.columns:
+        table_df["salary"] = (
+            table_df["salary"].fillna("").replace("", "Not Listed")
+        )
 
     st.dataframe(
-        df[available_cols],
+        table_df,
         column_config={
+            "salary": st.column_config.TextColumn("Salary"),
             "link": st.column_config.LinkColumn(
                 "Apply Link", display_text="Apply"
             ),
