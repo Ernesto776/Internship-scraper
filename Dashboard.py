@@ -28,9 +28,15 @@ from demo_service import (
     postings_to_dataframe,
     request_email_verification,
     scrape_demo_urls,
+    search_aggregator_jobs,
     send_verified_demo_alert,
 )
 from email_verifier import verify_magic_token, verify_otp_code
+from job_api_clients import (
+    ADZUNA_COUNTRIES,
+    AGGREGATOR_PROVIDERS,
+    JSEARCH_DATE_FILTERS,
+)
 from Scraper import process_and_notify
 from tracker_service import (
     apply_tracker_updates,
@@ -69,6 +75,7 @@ SVG_ICON_PLACEHOLDERS = {
     "run_check": "",
     "export_csv": "",
     "import_csv": "",
+    "api_search": "",
 }
 
 
@@ -329,7 +336,90 @@ def _render_demo_sidebar():
         st.rerun()
 
     st.sidebar.markdown("---")
+    _render_demo_aggregator_section()
+    st.sidebar.markdown("---")
     _render_demo_persistence_section()
+
+
+# Executes a rate-limited BYO-key aggregator search and updates session state.
+def _handle_aggregator_search(provider, query, location, credentials, options):
+    """Queries JSearch or Adzuna via BYO key and refreshes dashboard."""
+    allowed, remaining = check_cooldown(
+        st.session_state.get("last_scrape_ts", 0.0)
+    )
+    if not allowed:
+        st.sidebar.warning(
+            f"Please wait {remaining}s before running another search."
+        )
+        return
+
+    with st.spinner("Searching job aggregator API..."):
+        updated, added, new_rows, err = search_aggregator_jobs(
+            provider,
+            query,
+            location,
+            credentials,
+            st.session_state["demo_postings"],
+            options=options,
+        )
+    if err:
+        st.session_state["demo_feedback"] = (0, [err], "")
+        st.rerun()
+
+    st.session_state["demo_postings"] = updated
+    st.session_state["last_scrape_ts"] = time.time()
+    alert_msg = _maybe_send_auto_alert(new_rows)
+    st.session_state["demo_feedback"] = (added, [], alert_msg)
+    st.rerun()
+
+
+# Renders BYO-API-key search controls for LinkedIn, Indeed, and Glassdoor.
+def _render_demo_aggregator_section():
+    """Displays JSearch and Adzuna search inputs using visitor API keys."""
+    label = "Job Aggregator Search (BYO API Key)"
+    with st.sidebar.expander(label, expanded=False):
+        st.caption(
+            "Search LinkedIn, Indeed, and Glassdoor via your own API key. "
+            "Keys stay in memory only and are never saved."
+        )
+        provider = st.selectbox(
+            "Aggregator provider:",
+            options=list(AGGREGATOR_PROVIDERS),
+        )
+        credentials = {}
+        options = {}
+        if "Adzuna" in provider:
+            credentials["adzuna_app_id"] = st.text_input("Adzuna App ID")
+            credentials["adzuna_app_key"] = st.text_input(
+                "Adzuna App Key", type="password"
+            )
+            options["country"] = st.selectbox(
+                "Country:", options=list(ADZUNA_COUNTRIES)
+            )
+        else:
+            credentials["rapidapi_key"] = st.text_input(
+                "RapidAPI Key (JSearch)", type="password"
+            )
+            options["date_posted"] = st.selectbox(
+                "Date posted:", options=list(JSEARCH_DATE_FILTERS)
+            )
+            options["internships_only"] = st.checkbox(
+                "API Internships Only", value=True
+            )
+
+        api_query = st.text_input(
+            "Job search query:",
+            placeholder="software engineer intern",
+        )
+        api_location = st.text_input(
+            "Location (optional):",
+            placeholder="New York, NY or Remote",
+        )
+        _render_svg_slot("api_search")
+        if st.button("Search Job API"):
+            _handle_aggregator_search(
+                provider, api_query, api_location, credentials, options
+            )
 
 
 # Renders CSV export and import controls for cross-session persistence.

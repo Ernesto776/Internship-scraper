@@ -4,6 +4,7 @@ from datetime import datetime
 import re
 import time
 import pandas as pd
+from ats_adapters import detect_gated_job_platform
 from config import (
     ALERT_COOLDOWN_SECONDS,
     SCRAPE_COOLDOWN_SECONDS,
@@ -15,6 +16,7 @@ from email_verifier import (
     issue_verification_challenge,
     record_send_timestamp,
 )
+from job_api_clients import search_job_aggregator
 from Scraper import (
     fetch_postings,
     send_email_alert_with_status,
@@ -133,6 +135,10 @@ def scrape_demo_urls(raw_urls, existing_postings, fetch_fn=fetch_postings):
         is_valid, err = validate_public_url(url)
         if not is_valid:
             notices.append(f"Blocked '{url}': {err}")
+            continue
+        gated_notice = detect_gated_job_platform(url)
+        if gated_notice:
+            notices.append(gated_notice)
             continue
         rows = fetch_fn(url, validate_url=True)
         if not rows:
@@ -354,3 +360,33 @@ def send_verified_demo_alert(
     return True, time.time(), (
         f"Sent {len(postings)} posting(s) to {verified_email}!"
     )
+
+
+# Searches official job aggregator APIs with user-supplied API keys.
+def search_aggregator_jobs(
+    provider,
+    query,
+    location,
+    credentials,
+    existing_postings,
+    options=None,
+    search_fn=search_job_aggregator,
+):
+    """Queries JSearch/Adzuna via BYO key and merges results in memory."""
+    rows, err = search_fn(
+        provider,
+        query,
+        location=location,
+        credentials=credentials,
+        options=options,
+    )
+    if err:
+        return existing_postings, 0, [], err
+    if not rows:
+        return existing_postings, 0, [], (
+            "No postings matched that API query. Try broader keywords."
+        )
+    merged, added_count, new_rows = merge_unique_postings(
+        existing_postings, rows
+    )
+    return merged, added_count, new_rows, ""

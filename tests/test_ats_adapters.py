@@ -145,6 +145,29 @@ class TestAtsAdapters(unittest.TestCase):
         self.assertEqual(jobs[0]["salary"], "$150K - $200K")
         self.assertIn("Machine Learning", jobs[0]["description"])
 
+    # Verifies Handshake, LinkedIn, Indeed, and Glassdoor return notices.
+    def test_detect_gated_job_platform(self):
+        """Returns guidance for gated boards and empty for open sites."""
+        hs = ats_adapters.detect_gated_job_platform(
+            "https://cmu.joinhandshake.com/stu/postings"
+        )
+        self.assertIn("sso", hs.lower())
+
+        for url in (
+            "https://www.linkedin.com/jobs/search/",
+            "https://www.indeed.com/jobs?q=intern",
+            "https://www.glassdoor.com/Job/index.htm",
+        ):
+            msg = ats_adapters.detect_gated_job_platform(url)
+            self.assertIn("byo api key", msg.lower())
+
+        self.assertEqual(
+            ats_adapters.detect_gated_job_platform(
+                "https://boards.greenhouse.io/clear"
+            ),
+            "",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

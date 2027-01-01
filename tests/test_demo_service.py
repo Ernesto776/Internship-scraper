@@ -265,6 +265,62 @@ class TestDemoService(unittest.TestCase):
         interns = demo_service.filter_postings_df(df, internships_only=True)
         self.assertEqual(list(interns["title"]), ["Software Engineer Intern"])
 
+    # Verifies gated platforms return notices without scraping attempts.
+    @patch("url_guard.socket.getaddrinfo")
+    def test_scrape_demo_urls_gated_platform_notice(self, mock_dns):
+        """Skips fetch and returns notice for LinkedIn and Handshake URLs."""
+        mock_dns.return_value = [
+            (2, 1, 6, "", ("93.184.216.34", 0))
+        ]
+        fake_fetch = MagicMock()
+        _, added, _, notices = demo_service.scrape_demo_urls(
+            "https://www.linkedin.com/jobs\nhttps://app.joinhandshake.com",
+            [],
+            fetch_fn=fake_fetch,
+        )
+        self.assertEqual(added, 0)
+        self.assertEqual(len(notices), 2)
+        self.assertIn("byo api key", notices[0].lower())
+        self.assertIn("sso", notices[1].lower())
+        fake_fetch.assert_not_called()
+
+    # Integration test: search_aggregator_jobs merges unique BYO-key rows.
+    def test_search_aggregator_jobs_integration(self):
+        """Merges API search postings into session state without duplicates."""
+        fake_search = MagicMock(return_value=([{
+            "company": "Acme",
+            "title": "Software Engineer Intern",
+            "location": "Remote",
+            "salary": "$50/hr",
+            "description": "Computer Science degree required.",
+            "date_added": "Jan-01-2027",
+            "link": "https://linkedin.com/jobs/view/1",
+            "source_url": "JSearch (LinkedIn)",
+        }], ""))
+
+        merged, added, new_rows, err = demo_service.search_aggregator_jobs(
+            "JSearch",
+            "software engineer intern",
+            "Remote",
+            {"rapidapi_key": "abc"},
+            [],
+            search_fn=fake_search,
+        )
+        self.assertEqual(err, "")
+        self.assertEqual(added, 1)
+        self.assertEqual(len(new_rows), 1)
+        self.assertEqual(merged[0]["status"], "New")
+
+        _, added_again, _, _ = demo_service.search_aggregator_jobs(
+            "JSearch",
+            "software engineer intern",
+            "Remote",
+            {"rapidapi_key": "abc"},
+            merged,
+            search_fn=fake_search,
+        )
+        self.assertEqual(added_again, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

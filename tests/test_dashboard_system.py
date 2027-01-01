@@ -135,10 +135,16 @@ class TestDashboardSystem(unittest.TestCase):
 
         self.assertEqual(len(at.exception), 0)
         self.assertEqual(len(captured_codes), 1)
-        self.assertEqual(len(at.sidebar.text_input), 2)
+        otp_inputs = [
+            inp for inp in at.sidebar.text_input if "6-digit" in inp.label.lower()
+        ]
+        self.assertEqual(len(otp_inputs), 1)
 
-        at.sidebar.text_input[1].set_value(captured_codes[0])
-        at.sidebar.button[1].click().run()
+        otp_inputs[0].set_value(captured_codes[0])
+        verify_btns = [
+            btn for btn in at.sidebar.button if btn.label == "Verify Code"
+        ]
+        verify_btns[0].click().run()
 
         self.assertEqual(len(at.exception), 0)
         self.assertEqual(
@@ -262,6 +268,47 @@ class TestDashboardSystem(unittest.TestCase):
         self.assertEqual(int(at.metric[0].value), 1)
         self.assertEqual(
             list(at.dataframe[0].value["title"]), ["Software Engineer Intern"]
+        )
+
+    # Exercises BYO-key JSearch aggregator search from the sidebar expander.
+    @patch.dict(
+        os.environ, {"DEMO_MODE": "true", "DATABASE_URL": ""}, clear=False
+    )
+    @patch("job_api_clients.requests.get")
+    def test_byo_key_jsearch_sidebar_search(self, mock_get):
+        """Submits BYO RapidAPI key + query in sidebar and renders jobs."""
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.json.return_value = {
+            "data": [{
+                "job_title": "Software Engineer Intern",
+                "employer_name": "LinkedIn Partner Co",
+                "job_publisher": "LinkedIn",
+                "job_location": "Remote",
+                "job_salary_string": "$52/hr",
+                "job_description": "Requirements: Computer Science.",
+                "job_posted_at_datetime_utc": "2027-01-01T00:00:00Z",
+                "job_apply_link": "https://www.linkedin.com/jobs/view/777",
+            }]
+        }
+        mock_get.return_value = resp
+
+        at = AppTest.from_file(DASHBOARD_PATH, default_timeout=15)
+        at.run()
+
+        # Sidebar inputs: [0]=verify email, [1]=rapidapi key, [2]=query, [3]=loc
+        at.sidebar.text_input[1].set_value("visitor-rapid-key")
+        at.sidebar.text_input[2].set_value("software engineer intern")
+        api_buttons = [
+            btn for btn in at.sidebar.button if btn.label == "Search Job API"
+        ]
+        self.assertEqual(len(api_buttons), 1)
+        api_buttons[0].click().run()
+
+        self.assertEqual(len(at.exception), 0)
+        self.assertEqual(int(at.metric[0].value), 1)
+        self.assertEqual(
+            list(at.dataframe[0].value["company"]), ["LinkedIn Partner Co"]
         )
 
 

@@ -20,6 +20,12 @@ _GREENHOUSE_HOSTS = {
 }
 _LEVER_HOSTS = {"jobs.lever.co", "jobs.eu.lever.co"}
 _ASHBY_HOSTS = {"jobs.ashbyhq.com"}
+_GATED_PLATFORM_DOMAINS = (
+    ("joinhandshake.com", "Handshake"),
+    ("linkedin.com", "LinkedIn"),
+    ("indeed.com", "Indeed"),
+    ("glassdoor.com", "Glassdoor"),
+)
 _TOKEN_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 _EMBED_GH_API_RE = re.compile(
     r"https?://boards-api(?:\.eu)?\.greenhouse\.io/v1/boards/"
@@ -32,6 +38,28 @@ def _slug_to_company(slug):
     """Converts a board slug like 'my-company' into 'My Company'."""
     cleaned = str(slug or "").replace("-", " ").replace("_", " ").strip()
     return cleaned.title() if cleaned else "Unknown Company"
+
+
+# Detects login-gated or anti-bot protected job boards and explains limits.
+def detect_gated_job_platform(url):
+    """Returns a user-facing notice for Handshake/LinkedIn/Indeed/Glassdoor."""
+    host = (urlparse((url or "").strip()).hostname or "").lower()
+    if not host:
+        return ""
+    for domain, label in _GATED_PLATFORM_DOMAINS:
+        if host != domain and not host.endswith(f".{domain}"):
+            continue
+        if domain == "joinhandshake.com":
+            return (
+                f"{label} requires university SSO login and cannot be "
+                "scraped directly from a public server."
+            )
+        return (
+            f"{label} blocks unauthenticated scraping. Use 'Job Aggregator "
+            "Search (BYO API Key)' in the sidebar with your own JSearch "
+            "(RapidAPI) or Adzuna key instead."
+        )
+    return ""
 
 
 # Builds Greenhouse board descriptor from a parsed URL.
