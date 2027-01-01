@@ -34,6 +34,8 @@ def init_db():
             title TEXT,
             salary TEXT,
             location TEXT,
+            status TEXT DEFAULT 'New',
+            notes TEXT DEFAULT '',
             date_added TEXT,
             link TEXT,
             source_url TEXT,
@@ -42,6 +44,14 @@ def init_db():
         """)
     cursor.execute(
         "ALTER TABLE job_postings ADD COLUMN IF NOT EXISTS salary TEXT;"
+    )
+    cursor.execute(
+        "ALTER TABLE job_postings "
+        "ADD COLUMN IF NOT EXISTS status TEXT DEFAULT 'New';"
+    )
+    cursor.execute(
+        "ALTER TABLE job_postings "
+        "ADD COLUMN IF NOT EXISTS notes TEXT DEFAULT '';"
     )
 
     # Stores Key-Value
@@ -122,8 +132,8 @@ def fetch_postings_readonly():
         conn = get_connection()
         cursor = conn.cursor(cursor_factory=RealDictCursor)
         cursor.execute(
-            "SELECT company, title, salary, location, date_added, link, "
-            "source_url, scraped_at FROM job_postings;"
+            "SELECT company, title, salary, location, status, notes, "
+            "date_added, link, source_url, scraped_at FROM job_postings;"
         )
         rows = [dict(row) for row in cursor.fetchall()]
         cursor.close()
@@ -132,3 +142,30 @@ def fetch_postings_readonly():
     except Exception as exc:
         print(f"Read-only DB fetch notice: {exc}")
         return []
+
+
+# Persists status and notes edits for tracked postings in PostgreSQL.
+def update_posting_tracking_batch(changed_rows):
+    """Updates status and notes columns for modified job_postings rows."""
+    if not changed_rows or not has_database_config():
+        return
+    conn = get_connection()
+    cursor = conn.cursor()
+    query = (
+        "UPDATE job_postings SET status = %s, notes = %s "
+        "WHERE company = %s AND title = %s AND location = %s;"
+    )
+    for row in changed_rows:
+        cursor.execute(
+            query,
+            (
+                row.get("status", "New"),
+                row.get("notes", ""),
+                row.get("company", ""),
+                row.get("title", ""),
+                row.get("location", ""),
+            ),
+        )
+    conn.commit()
+    cursor.close()
+    conn.close()

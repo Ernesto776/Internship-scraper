@@ -348,15 +348,17 @@ def process_and_notify():
                 """
                     INSERT INTO job_postings (
                         company, title, salary, location,
-                        date_added, link, source_url
+                        status, notes, date_added, link, source_url
                     )
-                    VALUES (%s, %s, %s, %s, %s, %s, %s);
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s);
                 """,
                 (
                     job["company"],
                     job["title"],
                     job.get("salary", ""),
                     job["location"],
+                    job.get("status", "New"),
+                    job.get("notes", ""),
                     job["date_added"],
                     job["link"],
                     job.get("source_url", ""),

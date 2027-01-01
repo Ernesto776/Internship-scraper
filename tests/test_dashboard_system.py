@@ -71,9 +71,20 @@ class TestDashboardSystem(unittest.TestCase):
         self.assertEqual(int(at.metric[0].value), 2)
         rendered_df = at.dataframe[0].value
         self.assertIn("salary", rendered_df.columns)
+        self.assertIn("status", rendered_df.columns)
+        self.assertIn("notes", rendered_df.columns)
         self.assertEqual(list(rendered_df["salary"]), ["$50/hr", "Not Listed"])
 
         at.text_input[0].set_value("$50/hr").run()
+        self.assertEqual(len(at.exception), 0)
+        self.assertEqual(int(at.metric[0].value), 1)
+
+        # Mark Orbit Labs as Applied in session and verify Hide Applied works.
+        at.text_input[0].set_value("").run()
+        updated = list(at.session_state["demo_postings"])
+        updated[0] = dict(updated[0], status="Applied", notes="Sent!")
+        at.session_state["demo_postings"] = updated
+        at.checkbox[0].check().run()
         self.assertEqual(len(at.exception), 0)
         self.assertEqual(int(at.metric[0].value), 1)
 

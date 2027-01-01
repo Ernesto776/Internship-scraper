@@ -71,6 +71,8 @@ class TestDemoService(unittest.TestCase):
                 "title": "SWE Intern",
                 "salary": "$55/hr",
                 "location": "Remote",
+                "status": "Applied",
+                "notes": "Submitted Tuesday",
                 "date_added": "Aug-10-2026",
                 "link": "https://a.example/1",
                 "source_url": "https://site-a.com",
@@ -81,6 +83,8 @@ class TestDemoService(unittest.TestCase):
                 "title": "Data Intern",
                 "salary": "",
                 "location": "Austin, TX",
+                "status": "New",
+                "notes": "",
                 "date_added": "Aug-10-2026",
                 "link": "https://b.example/2",
                 "source_url": "https://site-b.com",
@@ -89,6 +93,7 @@ class TestDemoService(unittest.TestCase):
         ]
         df = demo_service.postings_to_dataframe(rows)
         self.assertIn("salary", df.columns)
+        self.assertIn("status", df.columns)
         self.assertEqual(
             demo_service.get_source_options(df),
             ["All Sites", "https://site-a.com", "https://site-b.com"],
@@ -101,6 +106,16 @@ class TestDemoService(unittest.TestCase):
         by_salary = demo_service.filter_postings_df(df, query="$55/hr")
         self.assertEqual(len(by_salary), 1)
         self.assertEqual(by_salary.iloc[0]["company"], "Alpha")
+
+        by_status = demo_service.filter_postings_df(
+            df, status_filter="Applied"
+        )
+        self.assertEqual(len(by_status), 1)
+        self.assertEqual(by_status.iloc[0]["company"], "Alpha")
+
+        hidden = demo_service.filter_postings_df(df, hide_applied=True)
+        self.assertEqual(len(hidden), 1)
+        self.assertEqual(hidden.iloc[0]["company"], "Beta")
 
         by_site = demo_service.filter_postings_df(
             df, source_filter="https://site-a.com"

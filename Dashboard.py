@@ -6,13 +6,20 @@ import pandas as pd
 import plotly.express as px
 import streamlit as st
 from config import (
+    APPLICATION_STATUSES,
     DEMO_BANNER_UNVERIFIED,
     DEMO_BANNER_VERIFIED,
     PRESET_DEMO_URLS,
     is_demo_mode,
     sync_streamlit_secrets,
 )
-from db import get_connection, get_scraper_status, init_db, set_scraper_status
+from db import (
+    get_connection,
+    get_scraper_status,
+    init_db,
+    set_scraper_status,
+    update_posting_tracking_batch,
+)
 from demo_service import (
     check_cooldown,
     filter_postings_df,
@@ -25,6 +32,12 @@ from demo_service import (
 )
 from email_verifier import verify_magic_token, verify_otp_code
 from Scraper import process_and_notify
+from tracker_service import (
+    apply_tracker_updates,
+    export_postings_csv,
+    import_postings_csv,
+    summarize_tracker_counts,
+)
 
 st.set_page_config(page_title="Internship Tracker & Analytics", layout="wide")
 
@@ -54,6 +67,8 @@ SVG_ICON_PLACEHOLDERS = {
     "clear_results": "",
     "save_settings": "",
     "run_check": "",
+    "export_csv": "",
+    "import_csv": "",
 }
 
 
@@ -310,6 +325,45 @@ def _render_demo_sidebar():
         st.session_state.pop("demo_feedback", None)
         st.rerun()
 
+    st.sidebar.markdown("---")
+    _render_demo_persistence_section()
+
+
+# Renders CSV export and import controls for cross-session persistence.
+def _render_demo_persistence_section():
+    """Lets demo visitors save and reload tracked postings via CSV."""
+    st.sidebar.subheader("Session Persistence (CSV)")
+    postings = st.session_state.get("demo_postings", [])
+    csv_bytes = export_postings_csv(postings)
+    _render_svg_slot("export_csv")
+    st.sidebar.download_button(
+        "Download Tracked CSV",
+        data=csv_bytes,
+        file_name="internship_tracker.csv",
+        mime="text/csv",
+        disabled=not postings,
+    )
+
+    _render_svg_slot("import_csv")
+    uploaded = st.sidebar.file_uploader(
+        "Restore Saved CSV",
+        type=["csv"],
+        key="demo_csv_upload",
+    )
+    if uploaded is not None and st.sidebar.button("Import CSV"):
+        merged, added, updated_cnt, err = import_postings_csv(
+            uploaded.getvalue(), postings
+        )
+        if err:
+            st.session_state["verify_notice"] = ("error", err)
+        else:
+            st.session_state["demo_postings"] = merged
+            st.session_state["verify_notice"] = (
+                "success",
+                f"Imported {added} new, updated {updated_cnt} posting(s).",
+            )
+        st.rerun()
+
 
 # Renders the full production sidebar backed by PostgreSQL settings.
 def _render_prod_sidebar():
@@ -392,6 +446,8 @@ def load_data():
                 "title",
                 "location",
                 "salary",
+                "status",
+                "notes",
                 "date_added",
                 "link",
                 "source_url",
@@ -400,15 +456,15 @@ def load_data():
         )
 
 
-# Renders interactive search and source-site filters above the dashboard.
+# Renders interactive search, site, and application status filters.
 def _render_search_controls(df):
-    """Lets visitors filter postings by keyword or source site."""
-    col_search, col_site = st.columns([2, 1])
+    """Lets visitors filter postings by keyword, site, and status."""
+    col_search, col_site, col_status = st.columns([2, 1, 1])
     with col_search:
         query = st.text_input(
             "Search postings",
             placeholder=(
-                "Filter by company, role, salary, location, or site..."
+                "Filter by company, role, salary, notes, or site..."
             ),
         )
     with col_site:
@@ -416,24 +472,59 @@ def _render_search_controls(df):
             "Filter by site",
             options=get_source_options(df),
         )
-    return filter_postings_df(df, query=query, source_filter=source_choice)
+    with col_status:
+        status_choice = st.selectbox(
+            "Filter by status",
+            options=["All Statuses"] + list(APPLICATION_STATUSES),
+        )
+    hide_applied = st.checkbox("Hide Applied & Rejected", value=False)
+    return filter_postings_df(
+        df,
+        query=query,
+        source_filter=source_choice,
+        status_filter=status_choice,
+        hide_applied=hide_applied,
+    )
 
 
 # Renders top summary KPI cards for the filtered dataset.
 def _render_metrics(df):
-    """Displays total roles, unique companies, and latest timestamp."""
-    col1, col2, col3 = st.columns(3)
+    """Displays total roles, companies, active pipeline, and timestamp."""
+    counts = summarize_tracker_counts(df)
+    col1, col2, col3, col4 = st.columns(4)
     col1.metric("Total Roles Tracked", len(df))
     unique_companies = df["company"].nunique() if not df.empty else 0
     col2.metric("Unique Companies", unique_companies)
+    col3.metric(
+        "Applied / Active", f"{counts['applied']} / {counts['active']}"
+    )
     has_scraped = not df.empty and "scraped_at" in df.columns
     latest_update = str(df["scraped_at"].max()) if has_scraped else "N/A"
-    col3.metric("Latest Update", latest_update)
+    col4.metric("Latest Update", latest_update)
 
 
-# Renders the postings table and Plotly Express insights charts.
-def _render_table_and_charts(df, show_source=False):
-    """Displays the postings dataframe and company/location charts."""
+# Persists edited status and notes back to session state or PostgreSQL.
+def _save_table_edits(edited_df, full_df, demo_active):
+    """Syncs modified tracking rows to demo session state or database."""
+    source_rows = (
+        st.session_state["demo_postings"]
+        if demo_active
+        else full_df.to_dict("records")
+    )
+    updated, changed = apply_tracker_updates(source_rows, edited_df)
+    if not changed:
+        return
+    if demo_active:
+        st.session_state["demo_postings"] = updated
+    else:
+        update_posting_tracking_batch(changed)
+        st.cache_data.clear()
+    st.rerun()
+
+
+# Renders the editable postings table and Plotly Express insights charts.
+def _render_table_and_charts(df, full_df=None, show_source=False):
+    """Displays editable tracker table and company/location charts."""
     if df.empty:
         st.info(
             "No internship postings loaded yet. Select or enter a website "
@@ -447,6 +538,8 @@ def _render_table_and_charts(df, show_source=False):
         "title",
         "salary",
         "location",
+        "status",
+        "notes",
         "date_added",
         "link",
     ]
@@ -459,10 +552,22 @@ def _render_table_and_charts(df, show_source=False):
             table_df["salary"].fillna("").replace("", "Not Listed")
         )
 
-    st.dataframe(
+    readonly_cols = [
+        col for col in available_cols if col not in ("status", "notes")
+    ]
+    edited_df = st.data_editor(
         table_df,
+        key="tracker_editor",
+        hide_index=True,
+        disabled=readonly_cols,
         column_config={
             "salary": st.column_config.TextColumn("Salary"),
+            "status": st.column_config.SelectboxColumn(
+                "Status",
+                options=list(APPLICATION_STATUSES),
+                required=True,
+            ),
+            "notes": st.column_config.TextColumn("Notes"),
             "link": st.column_config.LinkColumn(
                 "Apply Link", display_text="Apply"
             ),
@@ -470,6 +575,9 @@ def _render_table_and_charts(df, show_source=False):
             "source_url": st.column_config.TextColumn("Source Site"),
         },
         width="stretch",
+    )
+    _save_table_edits(
+        edited_df, full_df if full_df is not None else df, show_source
     )
 
     st.subheader("Hiring Insights & Metrics")
@@ -547,7 +655,9 @@ def main():
         filtered_df = _render_search_controls(raw_df)
         _render_metrics(filtered_df)
         st.markdown("---")
-        _render_table_and_charts(filtered_df, show_source=demo_active)
+        _render_table_and_charts(
+            filtered_df, full_df=raw_df, show_source=demo_active
+        )
     except Exception as e:
         st.error(f"Error loading dashboard: {e}")
 

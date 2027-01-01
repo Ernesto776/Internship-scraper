@@ -19,18 +19,13 @@ from Scraper import (
     send_email_alert_with_status,
     send_verification_email_with_status,
 )
+from tracker_service import (
+    POSTING_COLUMNS,
+    build_postings_dataframe,
+    normalize_status,
+    posting_identity_key,
+)
 from url_guard import validate_public_url
-
-POSTING_COLUMNS = [
-    "company",
-    "title",
-    "salary",
-    "location",
-    "date_added",
-    "link",
-    "source_url",
-    "scraped_at",
-]
 
 SMTP_ERROR_MESSAGES = {
     "missing_config": (
@@ -102,30 +97,22 @@ def check_cooldown(
     return False, remaining
 
 
-# Builds a normalized deduplication key for an internship posting.
-def _posting_key(job):
-    """Creates a case-insensitive identity tuple for a posting."""
-    return (
-        str(job.get("company", "")).strip().lower(),
-        str(job.get("title", "")).strip().lower(),
-        str(job.get("location", "")).strip().lower(),
-    )
-
-
 # Merges newly scraped postings into session records without duplicates.
 def merge_unique_postings(existing, incoming):
     """Prepends unseen postings and returns (merged, added_count, new_rows)."""
-    seen = {_posting_key(job) for job in existing}
+    seen = {posting_identity_key(job) for job in existing}
     new_items = []
     timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
     for job in incoming:
-        key = _posting_key(job)
+        key = posting_identity_key(job)
         if key in seen:
             continue
         seen.add(key)
         entry = dict(job)
         entry.setdefault("scraped_at", timestamp)
+        entry.setdefault("status", "New")
+        entry.setdefault("notes", "")
         new_items.append(entry)
 
     return new_items + list(existing), len(new_items), new_items
@@ -163,13 +150,7 @@ def scrape_demo_urls(raw_urls, existing_postings, fetch_fn=fetch_postings):
 # Converts posting dicts into a consistently structured DataFrame.
 def postings_to_dataframe(postings):
     """Builds a normalized DataFrame from session posting dicts."""
-    if not postings:
-        return pd.DataFrame(columns=POSTING_COLUMNS)
-    df = pd.DataFrame(postings)
-    for col in POSTING_COLUMNS:
-        if col not in df.columns:
-            df[col] = ""
-    return df[POSTING_COLUMNS]
+    return build_postings_dataframe(postings)
 
 
 # Returns dropdown options for filtering postings by source website.
@@ -183,9 +164,15 @@ def get_source_options(df):
     return ["All Sites"] + sources
 
 
-# Filters the postings DataFrame by keyword and source site.
-def filter_postings_df(df, query="", source_filter="All Sites"):
-    """Filters postings across company, title, location, and source."""
+# Filters the postings DataFrame by keyword, site, and tracking status.
+def filter_postings_df(
+    df,
+    query="",
+    source_filter="All Sites",
+    status_filter="All Statuses",
+    hide_applied=False,
+):
+    """Filters postings by keyword, source site, and application status."""
     if df.empty:
         return df
 
@@ -193,11 +180,26 @@ def filter_postings_df(df, query="", source_filter="All Sites"):
     if source_filter and source_filter != "All Sites":
         filtered = filtered[filtered["source_url"] == source_filter]
 
+    if status_filter and status_filter != "All Statuses":
+        statuses = filtered["status"].apply(normalize_status)
+        filtered = filtered[statuses == status_filter]
+
+    if hide_applied and "status" in filtered.columns:
+        statuses = filtered["status"].apply(normalize_status)
+        filtered = filtered[~statuses.isin(["Applied", "Rejected"])]
+
     cleaned_query = (query or "").strip().lower()
     if not cleaned_query:
         return filtered
 
-    search_cols = ["company", "title", "salary", "location", "source_url"]
+    search_cols = [
+        "company",
+        "title",
+        "salary",
+        "location",
+        "notes",
+        "source_url",
+    ]
     mask = pd.Series(False, index=filtered.index)
     for col in search_cols:
         if col in filtered.columns:
