@@ -5,6 +5,11 @@ import warnings
 import pandas as pd
 import plotly.express as px
 import streamlit as st
+from api_key_guide import (
+    build_api_guide_css,
+    get_api_key_guide,
+    render_api_guide_html,
+)
 from config import (
     APPLICATION_STATUSES,
     DEMO_BANNER_UNVERIFIED,
@@ -373,11 +378,38 @@ def _handle_aggregator_search(provider, query, location, credentials, options):
     st.rerun()
 
 
+# Renders the circular blue '?' help toggle and provider setup card.
+def _render_byo_api_help(provider_label):
+    """Displays toggleable API key instructions matching BYO-AI style."""
+    help_open = st.session_state.get("byo_api_help_open", False)
+    st.markdown(build_api_guide_css(help_open), unsafe_allow_html=True)
+
+    col_title, col_help = st.columns([5, 1], vertical_alignment="center")
+    with col_title:
+        st.markdown("**BYO API Key Setup**")
+    with col_help:
+        if st.button(
+            "?",
+            key="byo_api_help_btn",
+            help="Show instructions for getting API keys",
+        ):
+            st.session_state["byo_api_help_open"] = not help_open
+            st.rerun()
+
+    if st.session_state.get("byo_api_help_open", False):
+        guide = get_api_key_guide(provider_label)
+        st.markdown(render_api_guide_html(guide), unsafe_allow_html=True)
+
+
 # Renders BYO-API-key search controls for LinkedIn, Indeed, and Glassdoor.
 def _render_demo_aggregator_section():
     """Displays JSearch and Adzuna search inputs using visitor API keys."""
     label = "Job Aggregator Search (BYO API Key)"
     with st.sidebar.expander(label, expanded=False):
+        active_provider = st.session_state.get(
+            "byo_api_provider", AGGREGATOR_PROVIDERS[0]
+        )
+        _render_byo_api_help(active_provider)
         st.caption(
             "Search LinkedIn, Indeed, and Glassdoor via your own API key. "
             "Keys stay in memory only and are never saved."
@@ -385,6 +417,7 @@ def _render_demo_aggregator_section():
         provider = st.selectbox(
             "Aggregator provider:",
             options=list(AGGREGATOR_PROVIDERS),
+            key="byo_api_provider",
         )
         credentials = {}
         options = {}

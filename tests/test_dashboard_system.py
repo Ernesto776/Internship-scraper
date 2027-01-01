@@ -311,6 +311,69 @@ class TestDashboardSystem(unittest.TestCase):
             list(at.dataframe[0].value["company"]), ["LinkedIn Partner Co"]
         )
 
+    # Verifies the blue '?' button toggles JSearch and Adzuna setup guides.
+    @patch.dict(
+        os.environ, {"DEMO_MODE": "true", "DATABASE_URL": ""}, clear=False
+    )
+    def test_byo_api_help_button_toggles_provider_guide(self):
+        """Toggles '?' guide card and switches content with provider."""
+        at = AppTest.from_file(DASHBOARD_PATH, default_timeout=15)
+        at.run()
+
+        help_buttons = [
+            btn for btn in at.sidebar.button if btn.label == "?"
+        ]
+        self.assertEqual(len(help_buttons), 1)
+        self.assertFalse(
+            any(
+                '<div class="byo-api-guide-card"' in md.value
+                for md in at.sidebar.markdown
+            )
+        )
+
+        # Open help card for default JSearch provider.
+        help_buttons[0].click().run()
+        self.assertEqual(len(at.exception), 0)
+        jsearch_cards = [
+            md.value
+            for md in at.sidebar.markdown
+            if '<div class="byo-api-guide-card"' in md.value
+        ]
+        self.assertEqual(len(jsearch_cards), 1)
+        self.assertIn("How to Get a JSearch (RapidAPI) Key", jsearch_cards[0])
+        self.assertIn("rapidapi.com", jsearch_cards[0])
+
+        # Switch to Adzuna and confirm guide card updates immediately.
+        provider_boxes = [
+            sb
+            for sb in at.sidebar.selectbox
+            if sb.label == "Aggregator provider:"
+        ]
+        self.assertEqual(len(provider_boxes), 1)
+        provider_boxes[0].select("Adzuna API (Free Tier)").run()
+        self.assertEqual(len(at.exception), 0)
+        adzuna_cards = [
+            md.value
+            for md in at.sidebar.markdown
+            if '<div class="byo-api-guide-card"' in md.value
+        ]
+        self.assertEqual(len(adzuna_cards), 1)
+        self.assertIn("How to Get an Adzuna API Key", adzuna_cards[0])
+        self.assertIn("developer.adzuna.com", adzuna_cards[0])
+
+        # Click '?' again to collapse the guide card.
+        help_buttons = [
+            btn for btn in at.sidebar.button if btn.label == "?"
+        ]
+        help_buttons[0].click().run()
+        self.assertEqual(len(at.exception), 0)
+        self.assertFalse(
+            any(
+                '<div class="byo-api-guide-card"' in md.value
+                for md in at.sidebar.markdown
+            )
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
