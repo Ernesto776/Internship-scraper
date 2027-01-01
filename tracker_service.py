@@ -3,7 +3,11 @@
 from datetime import datetime
 import io
 import pandas as pd
-from config import APPLICATION_STATUSES, MAX_IMPORT_CSV_BYTES
+from config import (
+    APPLICATION_STATUSES,
+    MAX_DESCRIPTION_CHARS,
+    MAX_IMPORT_CSV_BYTES,
+)
 from job_parser import sanitize_job_link
 
 POSTING_COLUMNS = [
@@ -13,6 +17,7 @@ POSTING_COLUMNS = [
     "location",
     "status",
     "notes",
+    "description",
     "date_added",
     "link",
     "source_url",
@@ -107,6 +112,9 @@ def _normalize_imported_row(row, timestamp):
         "location": str(row.get("location", "")).strip(),
         "status": normalize_status(row.get("status", "New")),
         "notes": str(row.get("notes", "")).strip(),
+        "description": str(row.get("description", "")).strip()[
+            :MAX_DESCRIPTION_CHARS
+        ],
         "date_added": str(row.get("date_added", "")).strip(),
         "link": sanitize_job_link("https://", row.get("link", "#")),
         "source_url": str(row.get("source_url", "Imported CSV")).strip(),

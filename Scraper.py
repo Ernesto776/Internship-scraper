@@ -5,7 +5,13 @@ import html
 import os
 import signal
 import smtplib
-from config import MAX_EMAIL_ROWS, REQUEST_TIMEOUT_SECONDS, is_demo_mode
+from ats_adapters import detect_ats_board, parse_ats_response
+from config import (
+    MAX_ATS_API_BYTES,
+    MAX_EMAIL_ROWS,
+    REQUEST_TIMEOUT_SECONDS,
+    is_demo_mode,
+)
 from db import get_connection, get_scraper_status, init_db
 from dotenv import load_dotenv
 from email_verifier import validate_email_address
@@ -44,12 +50,13 @@ _parse_html_table_postings = parse_html_table_postings
 
 
 # Fetches raw text for a URL using SSRF-safe or standard HTTP requests.
-def _fetch_document_text(url, headers, validate_url):
+def _fetch_document_text(url, headers, validate_url, max_bytes=None):
     """Downloads document text and returns (text, success_bool)."""
     if validate_url:
-        html_text, err = fetch_safe_html(
-            url, headers=headers, timeout=REQUEST_TIMEOUT_SECONDS
-        )
+        kwargs = {"headers": headers, "timeout": REQUEST_TIMEOUT_SECONDS}
+        if max_bytes is not None:
+            kwargs["max_bytes"] = max_bytes
+        html_text, err = fetch_safe_html(url, **kwargs)
         if err:
             print(f"Notice: Blocked or failed fetch for {url}: ({err}).")
             return "", False
@@ -66,6 +73,43 @@ def _fetch_document_text(url, headers, validate_url):
         return "", False
 
 
+# Fetches and parses postings from a detected Greenhouse/Lever/Ashby board.
+def _fetch_ats_postings(board_info, source_url, headers, validate_url):
+    """Queries public ATS JSON endpoint with optional lightweight fallback."""
+    api_url = board_info["api_url"]
+    json_text, ok = _fetch_document_text(
+        api_url, headers, validate_url, max_bytes=MAX_ATS_API_BYTES
+    )
+    if not ok and board_info.get("fallback_url"):
+        json_text, ok = _fetch_document_text(
+            board_info["fallback_url"],
+            headers,
+            validate_url,
+            max_bytes=MAX_ATS_API_BYTES,
+        )
+    if not ok:
+        return []
+    return parse_ats_response(
+        board_info["ats_type"],
+        json_text,
+        source_url,
+        company_fallback=board_info["company"],
+    )
+
+
+# Resolves and parses a GitHub repository URL into job postings.
+def _fetch_github_postings(url, doc_text, headers, validate_url):
+    """Downloads raw README candidates for a GitHub repo and parses jobs."""
+    for raw_url in build_github_raw_candidates(url, doc_text):
+        raw_text, raw_ok = _fetch_document_text(raw_url, headers, validate_url)
+        if not raw_ok:
+            continue
+        jobs = parse_postings_from_document(raw_text, url)
+        if jobs:
+            return jobs
+    return []
+
+
 def fetch_postings(url, validate_url=False):
     """Fetches and parses postings from one URL."""
     headers = {
@@ -76,20 +120,24 @@ def fetch_postings(url, validate_url=False):
         "Accept-language": "en-US,en;q=0.9",
     }
 
+    direct_ats = detect_ats_board(url)
+    if direct_ats:
+        return _fetch_ats_postings(direct_ats, url, headers, validate_url)
+
     doc_text, ok = _fetch_document_text(url, headers, validate_url)
     if not ok:
         return []
 
-    if not is_github_repo_url(url):
-        return parse_postings_from_document(doc_text, url)
+    if is_github_repo_url(url):
+        return _fetch_github_postings(url, doc_text, headers, validate_url)
 
-    for raw_url in build_github_raw_candidates(url, doc_text):
-        raw_text, raw_ok = _fetch_document_text(raw_url, headers, validate_url)
-        if not raw_ok:
-            continue
-        jobs = parse_postings_from_document(raw_text, url)
-        if jobs:
-            return jobs
+    jobs = parse_postings_from_document(doc_text, url)
+    if jobs:
+        return jobs
+
+    embedded_ats = detect_ats_board(url, doc_text)
+    if embedded_ats:
+        return _fetch_ats_postings(embedded_ats, url, headers, validate_url)
     return []
 
 
@@ -348,9 +396,10 @@ def process_and_notify():
                 """
                     INSERT INTO job_postings (
                         company, title, salary, location,
-                        status, notes, date_added, link, source_url
+                        status, notes, description, date_added,
+                        link, source_url
                     )
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s);
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s);
                 """,
                 (
                     job["company"],
@@ -359,6 +408,7 @@ def process_and_notify():
                     job["location"],
                     job.get("status", "New"),
                     job.get("notes", ""),
+                    job.get("description", ""),
                     job["date_added"],
                     job["link"],
                     job.get("source_url", ""),

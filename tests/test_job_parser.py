@@ -214,6 +214,52 @@ class TestJobParser(unittest.TestCase):
         )
         self.assertEqual(jobs_md[0]["salary"], "$120k")
 
+    # Verifies Schema.org JSON-LD JobPosting fallback and EUR/GBP salaries.
+    def test_parses_jsonld_job_postings_and_euro_salary(self):
+        """Parses @graph JobPosting JSON-LD scripts and EUR/GBP salaries."""
+        self.assertEqual(
+            job_parser.extract_salary_text("Range: \u20ac150K - \u20ac250K"),
+            "\u20ac150K - \u20ac250K",
+        )
+        jsonld = {
+            "@context": "https://schema.org",
+            "@graph": [{
+                "@type": "JobPosting",
+                "title": "Software Engineer Intern",
+                "hiringOrganization": {"name": "Linear Labs"},
+                "jobLocation": {
+                    "address": {
+                        "addressLocality": "Austin",
+                        "addressRegion": "TX",
+                    }
+                },
+                "datePosted": "2027-01-01",
+                "url": "https://linearlabs.example/jobs/swe",
+                "description": "<p>Requirements: Computer Science.</p>",
+                "baseSalary": {
+                    "currency": "USD",
+                    "value": {
+                        "minValue": 45,
+                        "maxValue": 55,
+                        "unitText": "HOUR",
+                    },
+                },
+            }],
+        }
+        html_doc = (
+            '<html><head><script type="application/ld+json">'
+            f"{json.dumps(jsonld)}</script></head><body></body></html>"
+        )
+        jobs = job_parser.parse_postings_from_document(
+            html_doc, "https://linearlabs.example/careers"
+        )
+        self.assertEqual(len(jobs), 1)
+        self.assertEqual(jobs[0]["company"], "Linear Labs")
+        self.assertEqual(jobs[0]["location"], "Austin, TX")
+        self.assertEqual(jobs[0]["salary"], "$45 - $55/hour")
+        self.assertEqual(jobs[0]["date_added"], "Jan-01-2027")
+        self.assertIn("Computer Science", jobs[0]["description"])
+
 
 if __name__ == "__main__":
     unittest.main()

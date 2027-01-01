@@ -1,9 +1,11 @@
 """HTML, Markdown, and GitHub README parser for internship job boards."""
 
+import html
 import json
 import re
 from urllib.parse import urljoin, urlparse
 from bs4 import BeautifulSoup
+from config import MAX_DESCRIPTION_CHARS
 from db import parse_posted_date
 
 _GITHUB_HOSTS = {"github.com", "www.github.com"}
@@ -42,11 +44,13 @@ _HEADER_ALIASES = {
 }
 _MD_LINK_RE = re.compile(r"\[([^\]]*)\]\((https?://[^)\s]+)\)")
 _SALARY_RE = re.compile(
-    r"\$\s?\d[\d,]*(?:\.\d+)?\s*(?:[kK])?"
-    r"(?:\s*(?:-|to|\u2013|\u2014)\s*\$?\s?\d[\d,]*(?:\.\d+)?\s*(?:[kK])?)?"
+    r"[\$\u20ac\u00a3]\s?\d[\d,]*(?:\.\d+)?\s*(?:[kK])?"
+    r"(?:\s*(?:-|to|\u2013|\u2014)\s*[\$\u20ac\u00a3]?\s?"
+    r"\d[\d,]*(?:\.\d+)?\s*(?:[kK])?)?"
     r"(?:\s*(?:/|\bper\s+)(?:hr|hour|h|mo|month|yr|year|wk|week)\b)"
-    r"|\$\s?\d[\d,]*(?:\.\d+)?\s*[kK]"
-    r"(?:\s*(?:-|to|\u2013|\u2014)\s*\$?\s?\d[\d,]*(?:\.\d+)?\s*[kK])?",
+    r"|[\$\u20ac\u00a3]\s?\d[\d,]*(?:\.\d+)?\s*[kK]"
+    r"(?:\s*(?:-|to|\u2013|\u2014)\s*[\$\u20ac\u00a3]?\s?"
+    r"\d[\d,]*(?:\.\d+)?\s*[kK])?",
     re.IGNORECASE,
 )
 
@@ -204,6 +208,19 @@ def _extract_row_link(row, cols, col_map, source_url):
     return sanitize_job_link(source_url, raw_href)
 
 
+# Converts HTML job descriptions into clean, bounded plain text.
+def clean_html_description(raw_html, max_chars=MAX_DESCRIPTION_CHARS):
+    """Unescapes HTML, strips markup tags, and truncates to max_chars."""
+    if not raw_html:
+        return ""
+    unescaped = html.unescape(str(raw_html))
+    text = BeautifulSoup(unescaped, "html.parser").get_text(" ", strip=True)
+    normalized = " ".join(text.split())
+    if len(normalized) <= max_chars:
+        return normalized
+    return normalized[:max_chars].rstrip()
+
+
 # Extracts salary text from raw text using compensation patterns.
 def extract_salary_text(raw_text):
     """Returns matched compensation string (e.g. '$50/hr') or empty string."""
@@ -281,6 +298,7 @@ def _parse_single_html_table(table, source_url):
             "title": cell_texts[col_map["title"]],
             "salary": _extract_row_salary(cell_texts, col_map),
             "location": location,
+            "description": "",
             "date_added": parse_posted_date(raw_date),
             "link": _extract_row_link(row, cols, col_map, source_url),
             "source_url": source_url,
@@ -368,6 +386,7 @@ def _parse_md_data_row(cells, col_map, last_company, source_url):
         "title": cleaned_cells[col_map["title"]],
         "salary": _extract_row_salary(cleaned_cells, col_map),
         "location": location,
+        "description": "",
         "date_added": parse_posted_date(raw_date),
         "link": _extract_md_link(cells, col_map, source_url),
         "source_url": source_url,
@@ -418,10 +437,154 @@ def parse_markdown_table_postings(markdown_text, source_url):
     return parsed_jobs
 
 
-# Extracts postings from HTML tables first, falling back to Markdown tables.
+# Collects Schema.org JobPosting objects from parsed JSON-LD payloads.
+def _collect_jsonld_items(node):
+    """Flattens single dicts, lists, and @graph containers."""
+    if isinstance(node, list):
+        items = []
+        for entry in node:
+            items.extend(_collect_jsonld_items(entry))
+        return items
+    if not isinstance(node, dict):
+        return []
+    if "@graph" in node:
+        return _collect_jsonld_items(node["@graph"])
+    node_type = node.get("@type", "")
+    types = node_type if isinstance(node_type, list) else [node_type]
+    if "JobPosting" in types:
+        return [node]
+    return []
+
+
+# Extracts location string from Schema.org jobLocation structures.
+def _extract_jsonld_location(job_loc):
+    """Formats Schema.org Place or PostalAddress location entries."""
+    if isinstance(job_loc, list):
+        parts = [_extract_jsonld_location(item) for item in job_loc]
+        return ", ".join(part for part in parts if part)
+    if isinstance(job_loc, str):
+        return job_loc.strip()
+    if not isinstance(job_loc, dict):
+        return ""
+    addr = job_loc.get("address")
+    if isinstance(addr, dict):
+        fields = [
+            addr.get("addressLocality", ""),
+            addr.get("addressRegion", ""),
+            addr.get("addressCountry", ""),
+        ]
+        joined = ", ".join(str(f).strip() for f in fields if f)
+        if joined:
+            return joined
+    return str(job_loc.get("name", "")).strip()
+
+
+# Formats a Schema.org QuantitativeValue dict into a salary string.
+def _format_quantitative_value(val, symbol):
+    """Extracts min/max or single salary amount from QuantitativeValue."""
+    min_v = val.get("minValue", "")
+    max_v = val.get("maxValue", "")
+    unit = str(val.get("unitText", "")).lower()
+    suffix = f"/{unit}" if unit else ""
+    if min_v and max_v:
+        return f"{symbol}{min_v} - {symbol}{max_v}{suffix}"
+    single = val.get("value") or min_v or max_v
+    return f"{symbol}{single}{suffix}" if single else ""
+
+
+# Formats Schema.org baseSalary or falls back to description salary text.
+def _extract_jsonld_salary(item, description):
+    """Extracts structured MonetaryAmount salary or inline description pay."""
+    base = item.get("baseSalary")
+    if isinstance(base, dict):
+        val = base.get("value")
+        currency = str(base.get("currency", "$") or "$").strip()
+        symbol = "$" if currency.upper() == "USD" else f"{currency} "
+        if isinstance(val, dict):
+            formatted = _format_quantitative_value(val, symbol)
+            if formatted:
+                return formatted
+        elif val:
+            return f"{symbol}{val}"
+    return extract_salary_text(description)
+
+
+# Converts an ISO-8601 date prefix (YYYY-MM-DD) into Mon-DD-YYYY format.
+def _format_iso_date_str(date_str):
+    """Formats YYYY-MM-DD strings consistently with parse_posted_date."""
+    cleaned = str(date_str or "").strip()
+    match = re.match(r"^(\d{4})-(\d{2})-(\d{2})", cleaned)
+    if not match:
+        return parse_posted_date(cleaned)
+    year, month, day = match.groups()
+    months = (
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+        "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    )
+    idx = int(month) - 1
+    if 0 <= idx < 12:
+        return f"{months[idx]}-{day}-{year}"
+    return parse_posted_date(cleaned)
+
+
+# Normalizes one Schema.org JobPosting dictionary into a posting record.
+def _parse_single_jsonld_item(item, source_url):
+    """Converts one JSON-LD JobPosting object into a posting dict."""
+    title = str(item.get("title", "")).strip()
+    if not title:
+        return None
+    org = item.get("hiringOrganization") or {}
+    company = (
+        str(org.get("name", "")).strip()
+        if isinstance(org, dict)
+        else str(org).strip()
+    )
+    desc = clean_html_description(item.get("description", ""))
+    loc = _extract_jsonld_location(item.get("jobLocation"))
+    raw_url = item.get("url") or source_url
+    return {
+        "company": company or "Unknown Company",
+        "title": title,
+        "salary": _extract_jsonld_salary(item, desc),
+        "location": loc,
+        "description": desc,
+        "date_added": _format_iso_date_str(item.get("datePosted")),
+        "link": sanitize_job_link(source_url, raw_url),
+        "source_url": source_url,
+    }
+
+
+# Extracts Schema.org JobPosting entries embedded in HTML JSON-LD scripts.
+def parse_jsonld_job_postings(html_text, source_url):
+    """Parses Schema.org JobPosting JSON-LD scripts from career HTML."""
+    if not html_text or "application/ld+json" not in html_text.lower():
+        return []
+    soup = BeautifulSoup(html_text, "html.parser")
+    parsed_jobs = []
+
+    for script in soup.find_all("script", type="application/ld+json"):
+        raw = script.string or script.get_text()
+        if not raw:
+            continue
+        try:
+            payload = json.loads(raw)
+        except Exception:
+            continue
+        for item in _collect_jsonld_items(payload):
+            job = _parse_single_jsonld_item(item, source_url)
+            if job:
+                parsed_jobs.append(job)
+
+    return parsed_jobs
+
+
+# Extracts postings from HTML/Markdown tables, falling back to JSON-LD.
 def parse_postings_from_document(content, source_url):
-    """Parses internship postings from an HTML or Markdown document."""
+    """Parses internship postings from HTML, Markdown, or JSON-LD."""
     jobs = parse_html_table_postings(content, source_url)
     if jobs:
         return jobs
-    return parse_markdown_table_postings(content, source_url)
+    md_jobs = parse_markdown_table_postings(content, source_url)
+    if md_jobs:
+        return md_jobs
+    return parse_jsonld_job_postings(content, source_url)

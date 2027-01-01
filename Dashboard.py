@@ -312,7 +312,10 @@ def _render_demo_sidebar():
         value=preset_url,
         placeholder="https://github.com/SimplifyJobs/Summer2027-Internships",
         height=100,
-        help="Supports GitHub internship repos and HTML <table> job boards.",
+        help=(
+            "Supports GitHub repos, Greenhouse, Lever, Ashby, JSON-LD, "
+            "and HTML tables."
+        ),
     )
 
     _render_svg_slot("search_scrape")
@@ -448,6 +451,7 @@ def load_data():
                 "salary",
                 "status",
                 "notes",
+                "description",
                 "date_added",
                 "link",
                 "source_url",
@@ -456,15 +460,15 @@ def load_data():
         )
 
 
-# Renders interactive search, site, and application status filters.
+# Renders interactive search, keyword, site, and status filters.
 def _render_search_controls(df):
-    """Lets visitors filter postings by keyword, site, and status."""
+    """Lets visitors filter by keywords, descriptions, site, and status."""
     col_search, col_site, col_status = st.columns([2, 1, 1])
     with col_search:
         query = st.text_input(
             "Search postings",
             placeholder=(
-                "Filter by company, role, salary, notes, or site..."
+                "Search title, description, company, salary, or notes..."
             ),
         )
     with col_site:
@@ -477,13 +481,44 @@ def _render_search_controls(df):
             "Filter by status",
             options=["All Statuses"] + list(APPLICATION_STATUSES),
         )
-    hide_applied = st.checkbox("Hide Applied & Rejected", value=False)
+
+    col_inc, col_exc = st.columns(2)
+    with col_inc:
+        included_keywords = st.text_input(
+            "Included keywords (comma-separated)",
+            placeholder="e.g. software engineer, computer science, python",
+            help=(
+                "Keeps postings matching these keywords in title, "
+                "description, company, or location."
+            ),
+        )
+    with col_exc:
+        excluded_keywords = st.text_input(
+            "Excluded title keywords (comma-separated)",
+            placeholder="e.g. marketer, hr, business, sales",
+            help="Hides postings whose job title contains any of these terms.",
+        )
+
+    col_f1, col_f2, col_f3 = st.columns(3)
+    with col_f1:
+        hide_applied = st.checkbox("Hide Applied & Rejected", value=False)
+    with col_f2:
+        internships_only = st.checkbox("Internships Only", value=False)
+    with col_f3:
+        match_all_keywords = st.checkbox(
+            "Match all included keywords", value=False
+        )
+
     return filter_postings_df(
         df,
         query=query,
         source_filter=source_choice,
         status_filter=status_choice,
         hide_applied=hide_applied,
+        internships_only=internships_only,
+        included_keywords=included_keywords,
+        excluded_keywords=excluded_keywords,
+        match_all_keywords=match_all_keywords,
     )
 
 
@@ -579,6 +614,7 @@ def _render_table_and_charts(df, full_df=None, show_source=False):
     _save_table_edits(
         edited_df, full_df if full_df is not None else df, show_source
     )
+    _render_description_viewer(df)
 
     st.subheader("Hiring Insights & Metrics")
     col_left, col_right = st.columns(2)
@@ -604,6 +640,31 @@ def _render_table_and_charts(df, full_df=None, show_source=False):
             title="Geographic Distribution",
         )
         st.plotly_chart(fig2, width="stretch")
+
+
+# Renders an expandable role description viewer for filtered postings.
+def _render_description_viewer(df):
+    """Displays full extracted job description and requirements on demand."""
+    if df.empty or "description" not in df.columns:
+        return
+    with_desc = df[df["description"].fillna("").str.strip() != ""]
+    if with_desc.empty:
+        return
+
+    with st.expander("Inspect Role Description & Requirements", expanded=False):
+        options = list(with_desc.index)
+        selected_idx = st.selectbox(
+            "Select a role to view full description:",
+            options=options,
+            format_func=lambda idx: (
+                f"{with_desc.loc[idx, 'company']} - "
+                f"{with_desc.loc[idx, 'title']} "
+                f"({with_desc.loc[idx, 'location']})"
+            ),
+        )
+        row = with_desc.loc[selected_idx]
+        st.markdown(f"**Apply Link:** {row['link']}")
+        st.write(row["description"])
 
 
 # Initializes production database and triggers cold-boot scrape if empty.

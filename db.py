@@ -36,6 +36,7 @@ def init_db():
             location TEXT,
             status TEXT DEFAULT 'New',
             notes TEXT DEFAULT '',
+            description TEXT DEFAULT '',
             date_added TEXT,
             link TEXT,
             source_url TEXT,
@@ -52,6 +53,10 @@ def init_db():
     cursor.execute(
         "ALTER TABLE job_postings "
         "ADD COLUMN IF NOT EXISTS notes TEXT DEFAULT '';"
+    )
+    cursor.execute(
+        "ALTER TABLE job_postings "
+        "ADD COLUMN IF NOT EXISTS description TEXT DEFAULT '';"
     )
 
     # Stores Key-Value
@@ -133,7 +138,8 @@ def fetch_postings_readonly():
         cursor = conn.cursor(cursor_factory=RealDictCursor)
         cursor.execute(
             "SELECT company, title, salary, location, status, notes, "
-            "date_added, link, source_url, scraped_at FROM job_postings;"
+            "description, date_added, link, source_url, scraped_at "
+            "FROM job_postings;"
         )
         rows = [dict(row) for row in cursor.fetchall()]
         cursor.close()

@@ -8,6 +8,9 @@ load_dotenv()
 
 REQUEST_TIMEOUT_SECONDS = int(os.getenv("REQUEST_TIMEOUT_SECONDS", "12"))
 MAX_SCRAPE_BYTES = int(os.getenv("MAX_SCRAPE_BYTES", str(5 * 1024 * 1024)))
+MAX_ATS_API_BYTES = int(
+    os.getenv("MAX_ATS_API_BYTES", str(20 * 1024 * 1024))
+)
 MAX_REDIRECTS = int(os.getenv("MAX_REDIRECTS", "5"))
 SCRAPE_COOLDOWN_SECONDS = int(os.getenv("SCRAPE_COOLDOWN_SECONDS", "5"))
 
@@ -22,6 +25,7 @@ VERIFY_MAX_SENDS_PER_WINDOW = int(
 VERIFY_MAX_ATTEMPTS = int(os.getenv("VERIFY_MAX_ATTEMPTS", "5"))
 ALERT_COOLDOWN_SECONDS = int(os.getenv("ALERT_COOLDOWN_SECONDS", "30"))
 MAX_EMAIL_ROWS = int(os.getenv("MAX_EMAIL_ROWS", "25"))
+MAX_DESCRIPTION_CHARS = int(os.getenv("MAX_DESCRIPTION_CHARS", "4000"))
 MAX_IMPORT_CSV_BYTES = int(
     os.getenv("MAX_IMPORT_CSV_BYTES", str(5 * 1024 * 1024))
 )

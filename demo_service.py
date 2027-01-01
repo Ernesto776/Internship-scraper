@@ -1,6 +1,7 @@
 """Backend business logic for the ephemeral public demo mode."""
 
 from datetime import datetime
+import re
 import time
 import pandas as pd
 from config import (
@@ -136,7 +137,8 @@ def scrape_demo_urls(raw_urls, existing_postings, fetch_fn=fetch_postings):
         rows = fetch_fn(url, validate_url=True)
         if not rows:
             notices.append(
-                f"No internship postings found at '{url}'."
+                f"No postings found at '{url}'. Supports GitHub "
+                "repos, Greenhouse, Lever, Ashby, JSON-LD, and HTML tables."
             )
             continue
         collected.extend(rows)
@@ -164,15 +166,86 @@ def get_source_options(df):
     return ["All Sites"] + sources
 
 
-# Filters the postings DataFrame by keyword, site, and tracking status.
+_INTERN_TITLE_RE = re.compile(
+    r"\b(?:intern|internship|internships|co-?op)\b", re.IGNORECASE
+)
+
+
+# Splits comma- or newline-separated keywords into lowercase unique terms.
+def parse_keyword_list(raw_keywords):
+    """Normalizes user-entered keyword filters into a unique list."""
+    if not raw_keywords:
+        return []
+    seen = set()
+    terms = []
+    for token in str(raw_keywords).replace("\n", ",").split(","):
+        cleaned = token.strip().lower()
+        if not cleaned or cleaned in seen:
+            continue
+        seen.add(cleaned)
+        terms.append(cleaned)
+    return terms
+
+
+# Joins searchable columns into one lowercased text Series per row.
+def _combined_search_series(df, columns):
+    """Builds concatenated lowercase text across specified DataFrame cols."""
+    combined = pd.Series("", index=df.index)
+    for col in columns:
+        if col in df.columns:
+            combined = combined + " " + df[col].fillna("").astype(str)
+    return combined.str.lower()
+
+
+# Filters rows by comma-separated included keywords across full text.
+def _apply_included_keywords(df, keywords, match_all):
+    """Keeps rows containing any (or all) included keywords."""
+    if not keywords or df.empty:
+        return df
+    haystack = _combined_search_series(
+        df,
+        [
+            "company",
+            "title",
+            "salary",
+            "location",
+            "notes",
+            "description",
+            "source_url",
+        ],
+    )
+    mask = pd.Series(match_all, index=df.index)
+    for term in keywords:
+        hit = haystack.str.contains(term, regex=False)
+        mask = (mask & hit) if match_all else (mask | hit)
+    return df[mask]
+
+
+# Filters out rows whose job title contains any excluded keyword.
+def _apply_excluded_titles(df, excluded_keywords):
+    """Removes rows whose title matches any excluded term."""
+    if not excluded_keywords or df.empty or "title" not in df.columns:
+        return df
+    titles = df["title"].fillna("").astype(str).str.lower()
+    excluded_mask = pd.Series(False, index=df.index)
+    for term in excluded_keywords:
+        excluded_mask = excluded_mask | titles.str.contains(term, regex=False)
+    return df[~excluded_mask]
+
+
+# Filters the postings DataFrame by keywords, site, status, and intern role.
 def filter_postings_df(
     df,
     query="",
     source_filter="All Sites",
     status_filter="All Statuses",
     hide_applied=False,
+    internships_only=False,
+    included_keywords="",
+    excluded_keywords="",
+    match_all_keywords=False,
 ):
-    """Filters postings by keyword, source site, and application status."""
+    """Filters postings by search query, keywords, site, and status."""
     if df.empty:
         return df
 
@@ -188,24 +261,34 @@ def filter_postings_df(
         statuses = filtered["status"].apply(normalize_status)
         filtered = filtered[~statuses.isin(["Applied", "Rejected"])]
 
+    if internships_only and "title" in filtered.columns:
+        titles = filtered["title"].fillna("").astype(str)
+        filtered = filtered[titles.str.contains(_INTERN_TITLE_RE)]
+
+    inc_terms = parse_keyword_list(included_keywords)
+    filtered = _apply_included_keywords(
+        filtered, inc_terms, match_all_keywords
+    )
+    exc_terms = parse_keyword_list(excluded_keywords)
+    filtered = _apply_excluded_titles(filtered, exc_terms)
+
     cleaned_query = (query or "").strip().lower()
-    if not cleaned_query:
+    if not cleaned_query or filtered.empty:
         return filtered
 
-    search_cols = [
-        "company",
-        "title",
-        "salary",
-        "location",
-        "notes",
-        "source_url",
-    ]
-    mask = pd.Series(False, index=filtered.index)
-    for col in search_cols:
-        if col in filtered.columns:
-            col_text = filtered[col].astype(str).str.lower()
-            mask = mask | col_text.str.contains(cleaned_query, regex=False)
-    return filtered[mask]
+    haystack = _combined_search_series(
+        filtered,
+        [
+            "company",
+            "title",
+            "salary",
+            "location",
+            "notes",
+            "description",
+            "source_url",
+        ],
+    )
+    return filtered[haystack.str.contains(cleaned_query, regex=False)]
 
 
 # Issues a verification challenge and emails both 6-digit code and link.

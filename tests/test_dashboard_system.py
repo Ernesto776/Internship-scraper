@@ -216,6 +216,54 @@ class TestDashboardSystem(unittest.TestCase):
             any("blocked" in w.value.lower() for w in at.sidebar.warning)
         )
 
+    # Exercises Greenhouse ATS scraping and keyword/description filtering.
+    @patch.dict(
+        os.environ, {"DEMO_MODE": "true", "DATABASE_URL": ""}, clear=False
+    )
+    @patch("url_guard.requests.get")
+    @patch("url_guard.socket.getaddrinfo")
+    def test_greenhouse_board_and_keyword_filters(self, mock_dns, mock_get):
+        """Scrapes Greenhouse API via UI and filters by included keywords."""
+        mock_dns.return_value = [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))
+        ]
+        gh_json = (
+            '{"jobs": ['
+            '{"title": "Software Engineer Intern", "company_name": "Clear", '
+            '"location": {"name": "NYC"}, "first_published": "2027-01-01", '
+            '"absolute_url": "https://job-boards.greenhouse.io/clear/jobs/1", '
+            '"content": "<p>Requirements: Computer Science.</p>"},'
+            '{"title": "Marketing Manager", "company_name": "Clear", '
+            '"location": {"name": "NYC"}, "first_published": "2027-01-01", '
+            '"absolute_url": "https://job-boards.greenhouse.io/clear/jobs/2", '
+            '"content": "<p>Manage brand campaigns.</p>"}'
+            "]}"
+        )
+        ok_resp = MagicMock()
+        ok_resp.is_redirect = False
+        ok_resp.is_permanent_redirect = False
+        ok_resp.encoding = "utf-8"
+        ok_resp.iter_content.return_value = [gh_json.encode("utf-8")]
+        mock_get.return_value = ok_resp
+
+        at = AppTest.from_file(DASHBOARD_PATH, default_timeout=15)
+        at.run()
+        at.sidebar.text_area[0].set_value(
+            "https://job-boards.greenhouse.io/clear"
+        )
+        at.sidebar.button[1].click().run()
+
+        self.assertEqual(len(at.exception), 0)
+        self.assertEqual(int(at.metric[0].value), 2)
+
+        # Filter by Included Keywords matching description ("Computer Science").
+        at.text_input[1].set_value("Computer Science").run()
+        self.assertEqual(len(at.exception), 0)
+        self.assertEqual(int(at.metric[0].value), 1)
+        self.assertEqual(
+            list(at.dataframe[0].value["title"]), ["Software Engineer Intern"]
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

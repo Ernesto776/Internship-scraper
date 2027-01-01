@@ -207,6 +207,64 @@ class TestDemoService(unittest.TestCase):
         self.assertFalse(ok_cfg)
         self.assertIn("not configured", msg_cfg.lower())
 
+    # Verifies included/excluded keyword and description filtering.
+    def test_keyword_description_and_internship_filters(self):
+        """Filters roles by included keywords, excluded titles, and intern."""
+        df = demo_service.postings_to_dataframe([
+            {
+                "company": "Acme",
+                "title": "Software Engineer Intern",
+                "location": "Remote",
+                "description": "Requirements: Computer Science or equivalent.",
+            },
+            {
+                "company": "Acme",
+                "title": "Data Analyst",
+                "location": "NYC",
+                "description": "SQL dashboards for marketing.",
+            },
+            {
+                "company": "Acme",
+                "title": "HR Coordinator",
+                "location": "NYC",
+                "description": "Recruiting operations.",
+            },
+            {
+                "company": "Acme",
+                "title": "Senior Software Engineer",
+                "location": "NYC",
+                "description": "Computer Science background preferred.",
+            },
+        ])
+
+        swe_only = demo_service.filter_postings_df(
+            df, included_keywords="Software engineer"
+        )
+        self.assertEqual(
+            list(swe_only["title"]),
+            ["Software Engineer Intern", "Senior Software Engineer"],
+        )
+
+        cs_desc = demo_service.filter_postings_df(
+            df, included_keywords="computer science"
+        )
+        self.assertEqual(len(cs_desc), 2)
+
+        all_match = demo_service.filter_postings_df(
+            df,
+            included_keywords="software engineer, intern",
+            match_all_keywords=True,
+        )
+        self.assertEqual(list(all_match["title"]), ["Software Engineer Intern"])
+
+        no_hr_data = demo_service.filter_postings_df(
+            df, excluded_keywords="hr, analyst"
+        )
+        self.assertEqual(len(no_hr_data), 2)
+
+        interns = demo_service.filter_postings_df(df, internships_only=True)
+        self.assertEqual(list(interns["title"]), ["Software Engineer Intern"])
+
 
 if __name__ == "__main__":
     unittest.main()

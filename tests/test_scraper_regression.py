@@ -279,7 +279,7 @@ class TestScraperRegression(unittest.TestCase):
             "<td>0d</td></tr></tbody></table>"
         )
 
-        def fetch_side_effect(target_url, headers=None, timeout=12):
+        def fetch_side_effect(target_url, **_kwargs):
             if "raw.githubusercontent.com" in target_url:
                 return raw_readme, ""
             return repo_html, ""
@@ -330,6 +330,62 @@ class TestScraperRegression(unittest.TestCase):
         self.assertIn(f"Showing first {config.MAX_EMAIL_ROWS} of 30", raw_email)
         self.assertIn("Company-00", raw_email)
         self.assertNotIn(f"Company-{config.MAX_EMAIL_ROWS:02d}", raw_email)
+
+    # Verifies direct ATS fetch and fallback when ?content=true fails.
+    @patch("Scraper.fetch_safe_html")
+    def test_fetch_postings_greenhouse_with_fallback(self, mock_fetch):
+        """Fetches Greenhouse API and falls back if content=true fails."""
+        gh_json = json.dumps({
+            "jobs": [{
+                "title": "SWE Intern",
+                "company_name": "Clear",
+                "location": {"name": "NYC"},
+                "first_published": "2027-01-01T09:00:00Z",
+                "absolute_url": "https://job-boards.greenhouse.io/clear/jobs/1",
+            }]
+        })
+
+        def fetch_side_effect(target_url, **_kwargs):
+            if "content=true" in target_url:
+                return "", "Response exceeded byte safety limit."
+            return gh_json, ""
+
+        mock_fetch.side_effect = fetch_side_effect
+        jobs = Scraper.fetch_postings(
+            "https://job-boards.greenhouse.io/clear", validate_url=True
+        )
+        self.assertEqual(len(jobs), 1)
+        self.assertEqual(jobs[0]["title"], "SWE Intern")
+        self.assertEqual(mock_fetch.call_count, 2)
+
+    # Verifies custom career HTML discovers embedded Lever ATS board.
+    @patch("Scraper.fetch_safe_html")
+    def test_fetch_postings_embedded_lever_board(self, mock_fetch):
+        """Discovers embedded Lever URL on custom careers HTML page."""
+        careers_html = (
+            '<html><body><a href="https://jobs.lever.co/acme">'
+            "View Open Roles</a></body></html>"
+        )
+        lever_json = json.dumps([{
+            "text": "Security Intern",
+            "categories": {"location": "Remote"},
+            "createdAt": 1798761600000,
+            "hostedUrl": "https://jobs.lever.co/acme/99",
+            "descriptionPlain": "Requirements: Computer Science.",
+        }])
+
+        def fetch_side_effect(target_url, **_kwargs):
+            if "api.lever.co" in target_url:
+                return lever_json, ""
+            return careers_html, ""
+
+        mock_fetch.side_effect = fetch_side_effect
+        jobs = Scraper.fetch_postings(
+            "https://acme.example/careers", validate_url=True
+        )
+        self.assertEqual(len(jobs), 1)
+        self.assertEqual(jobs[0]["company"], "Acme")
+        self.assertIn("Computer Science", jobs[0]["description"])
 
 
 if __name__ == "__main__":
